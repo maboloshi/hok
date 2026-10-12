@@ -141,3 +141,39 @@ fn explicit_scoop_still_wins() {
         fixture.root
     );
 }
+
+/// A config file that pins `root_path` does not outrank `$SCOOP`.
+///
+/// Upstream builds its roots from `$env:SCOOP, (get_config ROOT_PATH), … |
+/// Select-Object -First 1` (`lib/core.ps1:1375`), so the environment always
+/// comes first — a user who relocates a machine with `$SCOOP` must not be
+/// silently sent back to the root the file recorded.
+#[test]
+fn env_scoop_outranks_the_config_root() {
+    let fixture = Fixture::new("config_root_vs_env");
+
+    // A hok config pinning a *different* root than the one `$SCOOP` names.
+    let configured = fixture.base.join("configured-root");
+    std::fs::create_dir_all(&configured).unwrap();
+    let config_dir = fixture.home.join(".config").join("hok");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    // `\\` escapes, the way a JSON file on disk spells a Windows path.
+    let escaped = configured.to_string_lossy().replace('\\', "\\\\");
+    std::fs::write(
+        config_dir.join("config.json"),
+        format!(r#"{{"root_path": "{escaped}"}}"#),
+    )
+    .unwrap();
+
+    let (code, out) = fixture.run(&["config", "-a"]);
+    assert_eq!(code, 0, "config -a should succeed: {out}");
+    assert!(
+        out.contains(&fixture.root.display().to_string()),
+        "expected the $SCOOP root {:?} in output:\n{out}",
+        fixture.root
+    );
+    assert!(
+        !out.contains(&configured.display().to_string()),
+        "the config file's root must not win over $SCOOP:\n{out}"
+    );
+}
