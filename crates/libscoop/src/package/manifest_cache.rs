@@ -12,6 +12,9 @@
 //! The cache is populated when:
 //!   1. Buckets are updated (`hok update`)
 //!   2. On first query if the DB is empty
+//!   3. A bucket is added or removed (`hok bucket add` / `rm`), so the very
+//!      next `search` already sees the new bucket's manifests — and no longer
+//!      sees a removed bucket's rows
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -672,6 +675,58 @@ pub fn refresh(
     Ok(outcome)
 }
 
+/// Rebuild one bucket's rows in the cache after `hok bucket add`.
+///
+/// Upstream refreshes the cache for the new bucket's manifests right after the
+/// clone (`Set-ScoopDB -Path <that bucket's *.json>`, `lib/buckets.ps1:164-167`).
+/// hok does the equivalent by re-scanning the bucket — the same per-bucket
+/// rebuild [`refresh`] falls back to for a bucket its diff cannot cover.
+///
+/// An *empty* cache is deliberately left alone: caching one bucket would make
+/// [`is_populated`] true and stop the first query from building the cache for
+/// every other bucket. The next query (or update) builds it in full.
+pub fn refresh_bucket(session: &Session, bucket_name: &str) -> Fallible<()> {
+    if !session.config().use_sqlite_cache() || !db_exists(session) {
+        return Ok(());
+    }
+    let conn = open(session)?;
+    if !is_populated(&conn)? {
+        return Ok(());
+    }
+
+    let tx = conn.unchecked_transaction()?;
+    rescan_bucket_tx(&tx, session, bucket_name)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Drop one bucket's cached rows after `hok bucket rm`.
+///
+/// Upstream's `Remove-ScoopDBItem -Bucket $name` (`lib/buckets.ps1:180-183`);
+/// without it a removed bucket keeps answering `search` until the next update.
+/// The sync marker is dropped with the rows, so a re-added bucket is rebuilt
+/// from scratch instead of being diffed against a commit it no longer holds.
+pub fn remove_bucket(session: &Session, bucket_name: &str) -> Fallible<()> {
+    if !session.config().use_sqlite_cache() || !db_exists(session) {
+        return Ok(());
+    }
+    let conn = open(session)?;
+    let tx = conn.unchecked_transaction()?;
+    tx.execute("DELETE FROM app WHERE bucket = ?1", params![bucket_name])?;
+    tx.execute(
+        "DELETE FROM hok_manifest_sync WHERE bucket = ?1",
+        params![bucket_name],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Whether the cache database file exists at all — checked before [`open`] so
+/// a never-built (or disabled) cache is not *created* by a bucket add/remove.
+fn db_exists(session: &Session) -> bool {
+    session.config().root_path().join("scoop.db").exists()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -916,6 +971,87 @@ mod tests {
                 .map(String::as_str),
             Some("c2"),
             "the synced commit becomes the next update's baseline"
+        );
+    }
+
+    /// `bucket add` / `bucket rm` keep the cache in step with the buckets on
+    /// disk (upstream's `Set-ScoopDB` / `Remove-ScoopDBItem`): a just-added
+    /// bucket answers immediately, a removed one stops answering, and the
+    /// buckets in between are untouched.
+    #[test]
+    fn bucket_add_and_remove_update_the_cache_immediately() {
+        let root = tmpdir("cache_bucket_add_rm");
+        let session = test_session(&root);
+        session
+            .config_mut()
+            .unwrap()
+            .set("use_sqlite_cache", "true")
+            .unwrap();
+        write_bucket_manifest(&root, "main", "foo", r#"{"version": "1.0"}"#);
+        drop(populated(&root, &session));
+
+        // `bucket add extras`
+        write_bucket_manifest(&root, "extras", "bar", r#"{"version": "1.0"}"#);
+        refresh_bucket(&session, "extras").unwrap();
+        let conn = open(&session).unwrap();
+        assert_eq!(
+            row_count(&conn, "bar", "extras").len(),
+            1,
+            "the added bucket must be searchable right away"
+        );
+        assert_eq!(
+            row_count(&conn, "foo", "main").len(),
+            1,
+            "the other buckets must be left alone"
+        );
+        drop(conn);
+
+        // `bucket rm extras`
+        remove_bucket(&session, "extras").unwrap();
+        let conn = open(&session).unwrap();
+        assert!(
+            row_count(&conn, "bar", "extras").is_empty(),
+            "a removed bucket must stop answering"
+        );
+        assert_eq!(
+            row_count(&conn, "foo", "main").len(),
+            1,
+            "removing one bucket must not touch another"
+        );
+    }
+
+    /// An unbuilt cache is left alone by `bucket add`: caching a single bucket
+    /// would make [`is_populated`] true and stop the first query from building
+    /// the cache for every other bucket. A disabled cache is not even created.
+    #[test]
+    fn bucket_cache_maintenance_skips_an_unbuilt_or_disabled_cache() {
+        let root = tmpdir("cache_bucket_unbuilt");
+        let session = test_session(&root);
+        session
+            .config_mut()
+            .unwrap()
+            .set("use_sqlite_cache", "true")
+            .unwrap();
+        write_bucket_manifest(&root, "extras", "bar", r#"{"version": "1.0"}"#);
+
+        assert!(!db_exists(&session), "premise: no cache yet");
+        refresh_bucket(&session, "extras").unwrap();
+        assert!(
+            !db_exists(&session),
+            "an unbuilt cache must not be created from one bucket"
+        );
+
+        // Disabled: neither call touches (or creates) the database.
+        session
+            .config_mut()
+            .unwrap()
+            .set("use_sqlite_cache", "false")
+            .unwrap();
+        refresh_bucket(&session, "extras").unwrap();
+        remove_bucket(&session, "extras").unwrap();
+        assert!(
+            !db_exists(&session),
+            "a disabled cache must not be created or touched"
         );
     }
 

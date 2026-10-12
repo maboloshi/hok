@@ -418,6 +418,9 @@ impl BucketUpdateState {
 /// network has been touched. [`add_resolved`] performs the precheck and the
 /// clone.
 pub struct ResolvedBucket {
+    /// The bucket name, as it will be addressed by `bucket rm` and `search`.
+    name: String,
+
     /// The repository to clone from (never empty).
     remote_url: String,
 
@@ -478,6 +481,7 @@ pub fn resolve(session: &Session, name: &str, remote_url: &str) -> Fallible<Reso
     }
 
     Ok(ResolvedBucket {
+        name: name.to_owned(),
         remote_url: remote_url.to_owned(),
         path,
     })
@@ -521,7 +525,21 @@ pub async fn add_resolved(session: &Session, bucket: &ResolvedBucket) -> Fallibl
     session
         .git()
         .clone_repo(&bucket.remote_url, &bucket.path, proxy.as_deref())
-        .await
+        .await?;
+
+    // Upstream refreshes the cache with the new bucket's manifests right after
+    // the clone (`Set-ScoopDB`, `lib/buckets.ps1:164-167`), so the next
+    // `search` sees them without waiting for a bucket update. The bucket is
+    // already on disk at this point, so a cache failure must not fail the add —
+    // the cache is derived data and the next update refreshes it.
+    if let Err(e) = crate::package::manifest_cache::refresh_bucket(session, &bucket.name) {
+        tracing::warn!(
+            "failed to update the manifest cache for '{}': {e}",
+            bucket.name
+        );
+    }
+
+    Ok(())
 }
 
 /// Add a bucket to Scoop: [`resolve`] followed by [`add_resolved`].
@@ -880,7 +898,18 @@ pub fn remove(session: &Session, name: &str) -> Fallible<()> {
         return Err(Error::BucketNotFound(name.to_owned()));
     }
 
-    Ok(std::fs::remove_dir_all(path.as_path())?)
+    std::fs::remove_dir_all(path.as_path())?;
+
+    // Upstream drops the bucket's cached rows right after the removal
+    // (`Remove-ScoopDBItem -Bucket $name`, `lib/buckets.ps1:180-183`); without
+    // it `search` keeps answering from a bucket that no longer exists until the
+    // next update. The directory is already gone, so a cache failure only
+    // warns.
+    if let Err(e) = crate::package::manifest_cache::remove_bucket(session, name) {
+        tracing::warn!("failed to drop the manifest cache for '{name}': {e}");
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
