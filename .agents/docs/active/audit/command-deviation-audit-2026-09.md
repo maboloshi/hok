@@ -740,3 +740,75 @@
 | 位置 | 处置 |
 |---|---|
 | §4.5 `update` 的"已是最新"输出（第 150 行、第 683 行的"已修"） | **收窄为官方条件（对齐，不是新增偏离）**：官方只在**显式点名应用**时才逐条打 `$app: $version (latest version)`（`libexec/scoop-update.ps1:454-457`），`*`／`-a` 直接走到 `:472` 的摘要。第 683 行的"已修"当初落成了两条分支都逐包打 ⇒ `hok upgrade` 的查询是 `*`，摘要前会把整个安装列一遍。现在点名查询保留逐包行、通配（`*`／`--all`／裸 `upgrade`）只留 `cmd.update_all_latest` 一行，与官方条件一致。守卫：`tests/update_uptodate_cli.rs` 两个测试分别钉住"点名有逐包行"与"三种通配写法都无逐包行" |
+
+## 未登记偏差补登（2026-10-12）
+
+> **来源**：4 个子代理按「官方 `../Scoop`（tag `v0.6.0`）vs hok 工作树（`dev`，2026-10-12）」静态读码，逐条在
+> `scoop-gap-status.md`、本文档、`../plan/pending-tasks.md`、`upstream-0.6.0-impact-2026-10.md`、
+> `systemic-optimization-audit-2026-09.md`、`../plan/private-bucket-plan-2026-09.md` 六份登记文件里 grep 反查，
+> **零命中**者才收录（主会话另复核了其中 8 条）。共 **24 条**：2×P1、13×P2、9×P3。
+> **为什么 2026-09 那次没抓到**：那次口径是「同名子命令的可观察行为」（见 §1），本节落在它的射程外 ——
+> 横切层（PATH／环境变量／配置副作用）、安装引擎的 manifest 语义、以及 v0.5.3 → v0.6.0 的新增语义。
+> **状态**：全部**未修**；分类取值同 §1。两条曾标 ⏳待拍板的已于 2026-10-12 拍板：**A8 = 对齐官方**
+> （代码未落地，见 `../plan/pending-tasks.md` 的 `X8`）、**B5 = 登记为有意偏离**（同表 `X9`）。
+> 全部结论为静态读码，**动手前须按 [[investigate-first]] 复现**。
+
+### A. 横切层：PATH / 环境变量 / 配置副作用
+
+| # | 现象（官方 → hok） | 严重度 | 官方证据 | hok 证据 | 分类 |
+|---|---|---|---|---|---|
+| A1 | **shims 目录从不写入持久 PATH**：官方每建一个 shim 就 `Add-Path $abs_shimdir`（用户域；`-g` 时机器域）并打印 `Adding … to your path.`；hok 只 `ensure_dir`，全仓无 Add-Path 等价物 ⇒ 独立用 hok 时装出的命令不在 PATH 上 | **P1** | `lib/core.ps1:951-952`、`lib/system.ps1:96-120` | `crates/libscoop/src/shim.rs:339-342`（安装态）、`:617-619`（`shim add`） | 行为缺失 |
+| A2 | **`$SCOOP`/`$SCOOP_GLOBAL`/`$SCOOP_CACHE` 输给配置文件里的同名路径键**：官方 env 恒优先；hok 的 env 只是 serde default，键存在即被忽略（首跑迁移还会把 Scoop 的 `ROOT_PATH` 固化进 hok 配置）⇒ 靠 env 多根/隔离时静默拿到旧根 | P2 | `lib/core.ps1:1375,1378,1385` | `crates/libscoop/src/config.rs:179-181,223-225,298-300`（serde default）、`:1023-1056`（函数体）、`:106-115`（迁移） | 默认值不同 |
+| A3 | **环境变量写入不广播**：官方 `Set-EnvVar` 尾部 `Publish-EnvVar` → `SendMessageTimeout(HWND_BROADCAST, WM_SETTINGCHANGE, 'Environment')`；hok 只写注册表 ⇒ 变更要重登录才对 Explorer/新 shell 生效 | P2 | `lib/system.ps1:5-28,73` | `crates/libscoop/src/internal/env.rs:128-152` | 行为缺失 |
+| A4 | **`Complete-ConfigChange` 整体缺失**：`use_isolated_path` 开关时不迁移已有 PATH 条目；`use_sqlite_cache=true` 时不立即建缓存（要等下次 `update`） | P2 | `lib/core.ps1:162-235` | `crates/libscoop/src/config.rs:698-704,712-718` | 行为缺失 |
+| A5 | **隔离 PATH 不注入 `%SCOOP_PATH%`**：官方在 `env_add_path` 前先把 `%<VAR>%` 这条引用加进 PATH；缺它时隔离变量对普通进程不可见 | P2 | `lib/install.ps1:313-315` | `crates/libscoop/src/env.rs:64-109` | 行为缺失 |
+| A6 | **`GH_TOKEN`/`GITHUB_TOKEN` 不在 token 链**：官方 `Get-GitHubToken` = `SCOOP_GH_TOKEN` → config → `GH_TOKEN` → `GITHUB_TOKEN`；hok 只认前两者（`GITHUB_TOKEN` 只在 `ci-auto-pr` 里读）⇒ 只设厂商标准名的用户下载/checkver 不带 token | P2 | `lib/download.ps1:589-591` | `crates/libscoop/src/network.rs:36-43` | 行为缺失 |
+| A7 | **`bucket add`/`rm` 不维护 sqlite 缓存**：官方 add 后 `Set-ScoopDB`、rm 后 `Remove-ScoopDBItem`；hok 只靠下次 `update` 的按桶重建兜底 ⇒「rm 后、下次 update 前」`search` 仍返回已删桶的包 | P2 | `lib/buckets.ps1:164-167,180-183` | `crates/libscoop/src/bucket.rs:495-525,874-884`、`package/manifest_cache.rs:512-533` | 行为缺失 |
+| A8 | **`env_add_path` 安装侧缺过滤与 `-Force`**：官方滤掉空项、只保留 `is_in_dir $dir` 的条目，并 `-Force` 把已存在条目重新前移；hok 两项都不做（清单写 `..\..` 时包外路径被真写进 PATH），已存在则 `continue` 不前移 | P3 | `lib/install.ps1:316-317`、`lib/system.ps1:107` | `crates/libscoop/src/env.rs:77-105` | 边界处理不同 —— **2026-10-12 拍板：对齐官方**（代码未落地，见 `X8`） |
+| A9 | **配置发现忽略 `XDG_CONFIG_HOME`**：官方 `$env:XDG_CONFIG_HOME` 优先于 `%USERPROFILE%\.config`；hok 的迁移源/兜底源固定 `home/.config/scoop`（认 XDG 的 `internal/path.rs:40-46` 未被使用） | P3 | `lib/core.ps1:1347-1348` | `crates/libscoop/src/config.rs:1005-1007` | 行为缺失 |
+
+### B. 清单语义与安装/卸载引擎
+
+| # | 现象（官方 → hok） | 严重度 | 官方证据 | hok 证据 | 分类 |
+|---|---|---|---|---|---|
+| B1 | **安装期 shim 目标不解析、不校验**：官方依次试 `$dir\$target` → 裸 `$target` → `(Get-Command $target).Source`，全失败 `abort "Can't shim …"`；hok 无条件拼 `apps/<name>/<current\|ver>/<bin[0]>` 直接写 ⇒ 官方中断安装，hok 产出静默失效的 shim | **P1** | `lib/install.ps1:182-189` | `crates/libscoop/src/shim.rs:356-366` | 边界处理不同 |
+| B2 | **`env_set` 值不做 `ExpandString`**：官方 `InvokeCommand.ExpandString` 会展开 `$env:…` 与作用域内 PS 变量；hok 只走固定 token 表（`$dir/$original_dir/$persist_dir/$scoopdir/$version/$app/$bucket/$global/$cmd/$architecture`）⇒ 含 `$env:…` 的值被原样写字面量 | P2 | `lib/install.ps1:336` | `crates/libscoop/src/env.rs:122`、`package/operations/script.rs:597-636` | 语义不同 |
+| B3 | **`installer`/`uninstaller.file` 缺两处守卫且 `.ps1` 钩子被删**：官方先 `is_in_dir`（越界 abort）再 `Test-Path`（缺失 abort）；`.ps1` 走进程内 `& $progName` 且**不删文件**，仅外部命令分支在 `!keep` 时删。hok 无守卫，且对任意 `resolved` 在 `!keep` 时无条件删 ⇒ reinstall/reset 复跑时脚本已不在 | P2 | `lib/install.ps1:112-116,123-138` | `crates/libscoop/src/package/operations/script.rs:646-695,742-747` | 边界处理不同 |
+| B4 | **shortcuts 的 arguments 不做变量替换、不校验 target/icon**：官方对 arguments 做 `$dir/$original_dir/$persist_dir` 替换，target/icon 不存在则打印 `Creating shortcut … failed: Couldn't find …` 且**不创建**；hok 原样取 `shortcut[2]` 且无检查 ⇒ 参数带字面 `$dir`、死链快捷方式被静默创建 | P2 | `lib/shortcuts.ps1:17,32-39` | `crates/libscoop/src/shortcut.rs:124,152-195` | 行为缺失 |
+| B5 | **persist 第三态（源与目标都不存在）类型不同**：官方一律造**目录**（注释明说无法判断文件/目录故默认目录，用 pre_install 规避）→ junction；hok 按 `has_extension(target)` 判断，带扩展名时造**空文件** → 硬链接 ⇒ `persist: "config.ini"` 时两者给 post_install/uninstaller 的类型不同 | P2 | `lib/install.ps1:474-481` | `crates/libscoop/src/persist.rs:86-92` | **有意偏离（已登记）** —— 2026-10-12 拍板保留：上游注释自认这是猜测，hok 只在"包内既无源也无目标"的边缘态上做更精确的猜测（见 `X9`；已知反例＝带点却应为目录的名字） |
+| B6 | **`notes` 的 `$dir` 指版本目录**：官方 `$dir` 是 `link_current` 之后的 junction、`$original_dir` 才是真实版本目录；hok 同一 `working_dir` 兼两值 ⇒ 有 junction 时打印路径与官方不同 | P3 | `lib/install.ps1:58,355-361` | `crates/libscoop/src/package/sync_install.rs:875-884` → `package/operations/script.rs:618,634` | 语义不同 |
+| B7 | **归档格式判定大小写敏感**：官方 `switch -regex` 默认不区分大小写；hok 全是小写 `ends_with(".zip")` 等 ⇒ `Foo.ZIP`／`Setup.7Z` 被当普通文件拷进版本目录（语料罕见，建议先实测） | P3 | `lib/decompress.ps1:25-48` | `crates/libscoop/src/internal/archive.rs:34-68`、`package/operations/extract.rs:57` | 边界处理不同 |
+| B8 | **ARM64 回退只做了一半**：字段选择已回退（`effective_arch`），但**写安装记录**仍用 `Arch::current().name()`；官方存 `Get-SupportedArchitecture` 之后的架构 ⇒ ARM64 主机 + 清单无 arm64 变体时官方写 `64bit`/`32bit`、hok 写 `arm64`（影响 `scoop-install.json` 字节与 `info`/`export` 显示）。原 `scoop-gap-status.md:32` 按「已实现」登记，实为半数 | P2 | `lib/install.ps1:73` | `crates/libscoop/src/package/manifest.rs:943-948`（已回退）vs `package/sync_install.rs:953`（未回退） | 语义不同 |
+
+### C. v0.5.3 → v0.6.0 的新增语义（上游 76 提交 / 63 文件，逐条核后仅此 4 条既未实现也未登记）
+
+| # | 现象（官方 → hok） | 严重度 | 官方证据 | hok 证据 | 分类 |
+|---|---|---|---|---|---|
+| C1 | **`10bdd5a5`：URL/本地清单安装的包 `update <app>` 按记录的 url 重解析来源**；hok 把这类归 `__isolated__` 并在可升级过滤里排除 ⇒ `hok update <URL/本地装的包>` 恒零动作 exit 0 | P2 | `libexec/scoop-update.ps1:282` | `crates/libscoop/src/package/install_state.rs:307-313`、`package/query.rs:167-177` | 行为缺失 |
+| C2 | **`327040c`：GitHub token 收紧为 `^https://api\.github\.com/repos`（HTTPS-only）**；hok 用 `contains("api.github.com/repos")` 无协议判定 ⇒ 清单写 `http://api.github.com/repos/…` 时把 `Authorization` 明文发出去 | P2 | `lib/download.ps1:98` | `crates/libscoop/src/internal/network.rs:159-166,136,146`、`package/download.rs:425` | 边界处理不同 |
+| C3 | **`a7a7d340`：sqlite 取「语义最新行」**（`Select-LatestScoopDBRow` + `Compare-Version`）；hok 的缓存读路径不去重 ⇒ 共享 `scoop.db` 里同包多版本行时 `search` 重复/非最新 | P3 | `lib/database.ps1:293,361,425` | `crates/libscoop/src/package/manifest_cache.rs:542-586`、`package/query.rs:488,513-602` | 语义不同 |
+| C4 | **`f9c6913d`：下载失败打印预填 issue 链接**；hok 全仓无 `new_issue_msg` 实现 | P3 | `lib/download.ps1:27,479`、`libexec/scoop-download.ps1:122` | 无实现 | 输出或文案不同 |
+
+### D. 工具面
+
+| # | 现象（官方 → hok） | 严重度 | 官方证据 | hok 证据 | 分类 |
+|---|---|---|---|---|---|
+| D1 | **`bin/describe.ps1` + `lib/description.ps1` 无任何对应**（抓 homepage 抽 description，供维护者写清单）。**维护者专用**，description 的展示/搜索 hok 已有 | P3 | `bin/describe.ps1:32-64`、`lib/description.ps1:1-57` | 命令表 `src/cmd/mod.rs` 无此命令 | 行为缺失（维护者面） |
+| D2 | **`checkhashes` 的输出流与通过行文案**：hok 失败走 stderr、通过打 `✓ <app>`；官方一律 `Write-Host`（stdout）、通过行 `<app>: OK` ⇒ 重定向 stdout 的 CI 会丢失败明细 | P3 | `bin/checkhashes.ps1:56-59,141-148` | `src/cmd/checkhashes.rs:93-114`、`src/output.rs:278-279,365-376` | 输出或文案不同 |
+| D3 | **`scoop --version` 附带各 bucket 的 HEAD 提交**；hok 只打 `hok <ver> (built …)` | P3 | `bin/scoop.ps1:32-44` | clap 的 `--version`（`src/cmd/mod.rs`） | 输出或文案不同 |
+
+### 反向核查：登记落后于代码/上游的 7 处
+
+| 登记处 | 登记内容 | 实况 | 建议 |
+|---|---|---|---|
+| 本文档 §5.6（`:245-252`） | `which` 打印 shim 自身／不查 PATH／不查全局 —— 行为缺失 | **已全部对齐**：`src/cmd/which.rs:21-37` 经 `package::shim::command_path` 解析真实目标并分类 user+global shims | 三行回填 ✅（落地 sha 由落地会话补） |
+| `scoop-gap-status.md:32` | 「#21 架构 truthy 降级：ARM64 回退已实现」 | 只回退了字段选择，安装记录未回退 | 措辞收窄并改指 **B8** |
+| 本文档 §7.1（`:418`） | 「hok 只读配置键 `gh_token`，不读 `SCOOP_GH_TOKEN`」 | 已读（`network.rs:37`，空值视为无）；但缺 `GH_TOKEN`/`GITHUB_TOKEN` 两跳 | 该行标已修并改指 **A6** |
+| `upstream-0.6.0-impact-2026-10.md:49` | `bd2e93d` 行把上游条件写作 `^https?://` 并判「已对齐」 | v0.6.0 实际是 `^https://`（`327040c`：`lib/download.ps1:98`、`lib/autoupdate.ps1:122`），hok 的 Download profile 仍是 `https?` | 该行拆分，下载面改指 **C2** |
+| `upstream-0.6.0-impact-2026-10.md:67` | `aria2-fallback-enabled` 的 hok 侧行号写作 `config.rs:1159` | 实际在 `crates/libscoop/src/config.rs:1248`（`:1533` 另有一处引用） | 行号更正 |
+| `upstream-0.6.0-impact-2026-10.md:66,85` | `198818a` 行概括「hok 与上游同口径」 | 只对 `@version` pin 成立；同批 `10bdd5a5` 的「本地清单/URL 安装 `update` 重解析」未覆盖 | 补限定句并改指 **C1** |
+| `scoop-gap-status.md:26` | 「install_psmodule / ensure_install_dir_not_in_path / installer.keep / post_install $dir —— 复核确认已实现」 | `ensure_install_dir_not_in_path` 确实已实现，但同文件的 `env_add_path` 安装侧与 `.ps1` 保留语义未对齐 | 收窄该行范围并改指 **A8**、**B3** |
+
+**处置**：本节条目**均未修**。A8／B5 的处置决定已于 2026-10-12 拍板并登记进 `../plan/pending-tasks.md`
+（`X8` = 对齐官方待落地；`X9` = 有意偏离）；反向表 7 处待各自落地时同步回填。
+优先级建议：先 A1、B1 两条 P1。

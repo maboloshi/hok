@@ -29,6 +29,7 @@ Updated: 2026-10-12
 | **CA1** | `--dry-run`（uninstall → cleanup → install） | 下一批 | 验收 = 零副作用 | [`cli-additions-plan.md`](cli-additions-plan.md) |
 | **C1** | 官方独有 config 键的**剩余**真缺口 1 个：`show_manifest`（`use_external_7zip` 已于 2026-10-11 判为有意偏离，见 §5；`autostash_on_conflict` 已于 2026-10-09 落地） | 以后 | 单独立案：`show_manifest` 属安装前交互（新增交互面）。入口仍是 `ConfigInner` 加字段 + `set()` match + `list_all` | [`scoop-gap-status.md`](../audit/scoop-gap-status.md) |
 | **MS1** | 安装态解析的**决策后果**仍静默（回落路径本身已于 2026-10-11 在 `cleanup` 可见化）：`load_install_state` 把坏清单当"未安装"、`maybe_fill_upgradable` 当"不可升级" | 以后 | 需要给共享解析器加失败通道并贯穿 `Session`，调用点跨 7+ 模块（health/info/list/session/manifest_source/sync_remove/query）⇒ 单独一条工作流；判据与已覆盖部分见 [`2026-10-11-manifest-parse-visibility.md`](../../devlog/2026-10-11-manifest-parse-visibility.md) | H3 会话记录（2026-10-11） |
+| **X8** | `env_add_path` 安装侧对齐（空项过滤 + `is_in_dir` 越界过滤 + 已存在条目 `-Force` 前移） | 下一批 | 单点闭环，`crates/libscoop/src/env.rs` 的 `add` 分支（`:77-105`）；对标 `../Scoop/lib/install.ps1:316-317` + `lib/system.ps1:107`。验收 = 空串不再把版本目录本身写进 PATH、解析后落在应用目录外的条目被丢弃、已存在条目重新前移；卸载侧既有对齐不回退。2026-10-12 已拍板「对齐官方」 | [`command-deviation-audit-2026-09.md`](../audit/command-deviation-audit-2026-09.md) 的「未登记偏差补登」A8 |
 
 ## 3. 进行中
 
@@ -75,6 +76,8 @@ Updated: 2026-10-12
 | **X6** 清单 hash 算法前缀大小写 | 不改 | 官方运行时 `get_hash` 的 `-notcontains` 接受 `SHA256:`，但 hok 与官方 `schema.json` 同严（只认小写前缀）⇒ 是「比官方运行时更严」而非漏判。2026-10-11 实测本机 4 桶 22,845 份清单大写前缀 0 例，放宽只扩大接受面、无真实用例 |
 | **C2** nightly 判定大小写 | 不改 | 官方各处 `-eq 'nightly'` 不区分大小写，hok 精确比较。2026-10-11 实测 `"version": "Nightly"` 0 例；对齐会把「跳过 hash 校验」扩到大小写变体上，是放宽而非修正 |
 | **X7** `use_external_7zip`（原 C1 的 7z 半边） | 不做 | 上游原意是**依赖归属**而非性能：键为 true 时不装 Scoop 的 `7zip` helper、改用 PATH 上的 `7z.exe`，并跳过 `checkup` 的 helper 告警（`lib/decompress.ps1`、`lib/depends.ps1`、`libexec/scoop-checkup.ps1`）。hok 主力解压链不走 `7z.exe`，落点比上游窄且与 X2/X4 同面；要做必须与 X2 同批 |
+
+| **X9** persist 第三态造「文件」而非官方的「目录」 | 不改（有意偏离） | 「源与目标都不存在」时上游一律造目录（`../Scoop/lib/install.ps1:474-481`，注释自认这是猜测、让维护者用 `pre_install` 规避），hok 按 `has_extension` 造空文件再建硬链接（`crates/libscoop/src/persist.rs:86-92`）；2026-10-12 用户拍板保留。**已知反例**：清单写「带点但其实是目录」的名字时 hok 会造错。出处：`command-deviation-audit-2026-09.md` 的「未登记偏差补登」B5 |
 
 ## 6. 专题计划（细节在各自文档，本表只留指针）
 

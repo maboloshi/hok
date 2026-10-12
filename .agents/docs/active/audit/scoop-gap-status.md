@@ -53,6 +53,16 @@
 **退出码口径（2026-09-13 已更新）**：官方源码里 libexec 的 `exit N` 只有经 **`.ps1` shim 的 `exit $LASTEXITCODE`** 才成为进程码（cmd 路径丢码），`abort` 默认 1；hok 现按官方口径逐命令对齐，详见 devlog [`2026-09-13-s1-s13-exit-code-batch-policy.md`](../../devlog/2026-09-13-s1-s13-exit-code-batch-policy.md)。
 **已知真 bug 候选** → **2026-09-13 已核实并修复（S4，`38ecfa9`）**：`53e35f3` 只把 getter 默认改成 `false`，默认列/locale 长帮助/两份 README 漏改；现全部为 `false`，并新增守卫测试（新配置下每个 bool 行的默认列必须等于 getter）。
 **修复入口**：`.agents/docs/reports/command-deviation-fix-plan-2026-09.md`（已归档）= 新会话拆分计划 S1–S14（每条含范围/决策门/影响面/提交拆分/验收）；一条会话只做一个主题，开工引用「按该计划 S<n> 执行」。
+## 横切层 / 安装引擎 / 0.6.0 的未登记偏差（2026-10-12）
+
+4 个子代理按「官方 `v0.6.0` vs 当前工作树」静态读码，**补登 24 条**此前不在任何登记文件里的偏差，
+并把原先漏在「同名子命令」口径之外的三块补齐：横切层（PATH／环境变量／配置副作用）、安装引擎的
+manifest 语义、v0.5.3 → v0.6.0 的新增语义。其中 **P1 两条：shims 目录从不写入持久 PATH、安装期 shim
+目标不解析也不校验**；另 13×P2、9×P3，外加 7 处「登记落后于代码/上游」。逐条证据与分类见
+[`command-deviation-audit-2026-09.md`](command-deviation-audit-2026-09.md) 的「未登记偏差补登」一节；
+两条曾待拍板的已于 2026-10-12 定：`env_add_path` 安装侧**对齐官方**（待落地，`X8`）、persist 第三态
+**登记为有意偏离**（`X9`）。**均未修。**
+
 ## manifest 解析专题（现状）
 
 方法与单入口架构见技能 [[scoop-gap-audit]]，逐次落地见 devlog。
