@@ -107,6 +107,11 @@ pub(super) async fn execute_upgrade(
     if queries.is_empty() {
         queries.push("*");
     }
+    // Upstream's `$apps_param -ne '*'` test (`libexec/scoop-update.ps1:454`):
+    // a wildcard request — `*`, `--all`, or a bare `upgrade` — means the whole
+    // installation, so there is no per-app line to print. It gates the
+    // "already current" roll-call below only.
+    let named = packages.iter().any(|p| p != "*");
 
     ensure_global(session, sync.global, "upgrade")?;
 
@@ -145,17 +150,22 @@ pub(super) async fn execute_upgrade(
         )?;
         let installed = package::query::query_installed(session, &queries, &[])?;
         if !missing_target && upgradable.is_empty() && !installed.is_empty() {
-            // Upstream names every app it found current and closes with a hint
-            // (`libexec/scoop-update.ps1:442,457`).
-            for pkg in &installed {
-                println!(
-                    "{}",
-                    hok_i18n::t!(
-                        "cmd.update_latest",
-                        name = pkg.name(),
-                        version = pkg.version()
-                    )
-                );
+            // Name the apps the user explicitly asked about, then close with
+            // the hint — the same split upstream makes (the per-app line at
+            // `libexec/scoop-update.ps1:454-457`, the hint at `:472`, shared
+            // by both paths). A wildcard query skips the roll-call: naming
+            // every current app would print the whole installation first.
+            if named {
+                for pkg in &installed {
+                    println!(
+                        "{}",
+                        hok_i18n::t!(
+                            "cmd.update_latest",
+                            name = pkg.name(),
+                            version = pkg.version()
+                        )
+                    );
+                }
             }
             output::info(hok_i18n::t!("cmd.update_all_latest"));
             // Nothing can have been upgraded, so `-c` is a documented no-op
