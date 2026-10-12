@@ -66,7 +66,7 @@ Updated: 2026-10-12
 | 项 | 决定 | 理由 / 出处 |
 |---|---|---|
 | **V1** `virustotal` 对齐（含退出位掩码） | 不做 | 用户基本不用；[`command-deviation-audit-2026-09.md`](../audit/command-deviation-audit-2026-09.md) |
-| **EN1** `list` 升级箭头／计数页脚／多查询 OR、`search` 输出形态、`bucket known` 裸名称 | 不改 | 除非用户明确要求；同上（状态表） |
+| **EN1** `list` 升级箭头／计数页脚／多查询 OR、`search` 输出形态、`bucket known` 与 `list -k` 统一为同一张表格（官方 `known` 只输出裸名称列表） | 不改 | 除非用户明确要求；2026-10-12 用户要求两个入口显示一致（撤销 S14 对齐）；同上（状态表） |
 | **EN2** clone 失败打 libgit2 原文、`bucket list -k` 与 `bucket rm` 的多名称、`shim` 无 `alter` | 登记不修 | S14 有意偏离；同上 |
 | **EN3** checkver：xpath 命名空间、`checkver.url` 变量替换；Digest base64 失败回落 `.meta4` | 登记不动 | 有意偏离；[`command-deviation-audit-2026-09.md`](../audit/command-deviation-audit-2026-09.md) |
 | **EN4** upstream 0.6.0 的两条行为差：`git pull --tags --force`（只作用于桶同步）、`update -f` 丢 pin 重解析到桶 HEAD（hok 是原地重装） | 只记录差距 | 用户 2026-10-03 拍板；[`upstream-0.6.0-impact-2026-10.md`](../audit/upstream-0.6.0-impact-2026-10.md) |

@@ -132,12 +132,12 @@ pub async fn execute(args: Args, session: &Session) -> Result<()> {
             }
         }
         Command::Known => {
-            // Upstream prints the bare known-bucket names
-            // (`lib/buckets.ps1:48-50`); `bucket list -k` keeps the table as a
-            // hok extension.
-            for (name, _) in bucket::list_known() {
-                println!("{name}");
-            }
+            // `known` and `list -k` are two spellings of one query, so they
+            // render the same table. Upstream's `known` prints the bare names
+            // (`lib/buckets.ps1:48-50`) and `bucket known` matched it byte for
+            // byte until the two entry points visibly disagreed; the table now
+            // wins and that deviation is registered.
+            render_known(&bucket::list_known());
             Ok(())
         }
         Command::Remove { name } => {

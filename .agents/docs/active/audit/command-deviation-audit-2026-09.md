@@ -728,3 +728,9 @@
 | 跨命令：nightly 判定大小写 | **登记有意偏离（C2）**：官方各点 `-eq 'nightly'` 不区分大小写（`lib/install.ps1:21`、`libexec/scoop-download.ps1:99`、`libexec/scoop-update.ps1:286`、`bin/checkhashes.ps1:68`），`Package::is_nightly` 精确比较。实测 `"version": "Nightly"` **0 例**；对齐会把「跳过 hash 校验」扩到大小写变体上，属放宽而非修正 |
 | §6.3 `config` 的 `use_external_7zip` | **登记有意偏离（X7）**：上游原意是**依赖归属**而非性能——true 时不装 Scoop 的 `7zip` helper、改用 PATH 上的 `7z.exe`，并跳过 `checkup` 的 helper 告警（`lib/decompress.ps1:25-33,83-91`、`lib/depends.ps1:109`、`libexec/scoop-checkup.ps1:22`）；hok 主力解压链不走 `7z.exe`，落点窄且与 X2/X4 同面 ⇒ 不做 |
 | 跨命令：Start Menu 解析 | **已修（`4df879c`）**：`shortcut_dir` 的用户范围原先走 `config_dir()` 链（`%APPDATA%` → `$XDG_CONFIG_HOME` → `%USERPROFILE%\.config`），缺 `%APPDATA%` 时快捷方式落到 `%USERPROFILE%\.config\...` —— 那不是开始菜单。现按官方 `[Environment]::GetFolderPath('StartMenu'|'CommonStartMenu')`（`lib/shortcuts.ps1:22-29`）读注册表 `Shell Folders`；环境变量链保留为兜底（官方在同样环境下同样退化为 CWD 相对路径） |
+
+## 本轮处置：`bucket known` 与 `list -k` 统一渲染（2026-10-12）
+
+| 位置 | 处置 |
+|---|---|
+| §6.2 `bucket known` 的渲染 | **改回表格（有意偏离，撤销 S14 对齐）**：`known` 与 `list -k` 是同一查询的两种拼法，共用一个 `render_known`。S14 曾按官方 `lib/buckets.ps1:48-50` 把 `known` 改成裸名称（`56d9c1d`），代价是同一查询的两个入口显示不同内容（表头+两列表格 vs. 裸名称）。2026-10-12 用户要求两个入口显示一致 ⇒ 表格胜出，"裸名称"登记为有意偏离（`pending-tasks.md` EN1）。守卫：`tests/bucket_known_cli.rs` 断言两条命令输出逐字节相同，且含表头与仓库列 |
