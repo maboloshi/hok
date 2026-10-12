@@ -454,6 +454,76 @@ unsafe extern "system" {
     ) -> isize;
 }
 
+// ─── Environment-change broadcast (user32) ─────────────────────────────────
+//
+// Compiled out under `cfg(test)`: the test build's `internal::env::set` is a
+// deliberate no-op (see there), so nothing would call this and the unused-FFI
+// warnings would fail `clippy -D warnings`.
+
+/// `WM_SETTINGCHANGE`.
+#[cfg(all(target_os = "windows", not(test)))]
+const WM_SETTINGCHANGE: u32 = 0x001a;
+
+/// `SMTO_ABORTIFHUNG` — do not wait for a window that is not pumping messages.
+#[cfg(all(target_os = "windows", not(test)))]
+const SMTO_ABORTIFHUNG: u32 = 0x0002;
+
+/// `HWND_BROADCAST` (0xffff) as a raw handle value.
+#[cfg(all(target_os = "windows", not(test)))]
+const HWND_BROADCAST: usize = 0xffff;
+
+/// How long the broadcast may take, matching upstream's `SendMessageTimeout`
+/// timeout (`lib/system.ps1:25`).
+#[cfg(all(target_os = "windows", not(test)))]
+const BROADCAST_TIMEOUT_MS: u32 = 5000;
+
+// Safety: `hwnd` receives the documented `HWND_BROADCAST` pseudo-handle (or a
+// real window handle), `lparam` a null-terminated UTF-16 string, and
+// `lpdw_result` a valid out-parameter; the call borrows no other memory.
+#[cfg(all(target_os = "windows", not(test)))]
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn SendMessageTimeoutW(
+        hwnd: *mut c_void,
+        msg: u32,
+        wparam: usize,
+        lparam: *const u16,
+        fu_flags: u32,
+        u_timeout: u32,
+        lpdw_result: *mut usize,
+    ) -> isize;
+}
+
+/// Broadcast a `WM_SETTINGCHANGE`/`Environment` notification so that running
+/// programs (Explorer, new shells) pick up an environment change without a
+/// re-login, mirroring upstream `Publish-EnvVar` (`lib/system.ps1:5-28`).
+///
+/// Best-effort by design: upstream discards the result too, because a window
+/// that ignores the message (or has hung) must not fail the registry write
+/// that already succeeded.
+#[cfg(not(test))]
+pub fn publish_env_change() {
+    #[cfg(all(target_os = "windows", not(test)))]
+    {
+        let payload = encode_wide("Environment");
+        let mut result: usize = 0;
+        // SAFETY: `HWND_BROADCAST` is a valid pseudo-handle, `payload` is a
+        // valid null-terminated UTF-16 string, and `result` is a valid
+        // out-parameter for the duration of the call.
+        unsafe {
+            SendMessageTimeoutW(
+                HWND_BROADCAST as *mut c_void,
+                WM_SETTINGCHANGE,
+                0,
+                payload.as_ptr(),
+                SMTO_ABORTIFHUNG,
+                BROADCAST_TIMEOUT_MS,
+                &mut result,
+            );
+        }
+    }
+}
+
 // ─── Diagnostic probes (upstream `lib/diagnostic.ps1` + `scoop-checkup.ps1`) ─
 
 /// The Windows version as `(major, build)`.
