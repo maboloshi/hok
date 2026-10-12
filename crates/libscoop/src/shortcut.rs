@@ -22,6 +22,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::package::operations::expand_scoop_str_with_dirs;
 use crate::{Event, Session, error::Fallible, internal, package::Package};
 
 /// The Start Menu folder for a scope, from the registry — upstream's
@@ -87,10 +88,33 @@ fn shortcut_link_path(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{name}.lnk"))
 }
 
+/// Why a manifest shortcut entry cannot be created — upstream's two
+/// `startmenu_shortcut` guards (lib/shortcuts.ps1:32-39). Either failure makes
+/// the caller warn and skip the entry, so no `.lnk` is written.
+#[derive(Debug, PartialEq, Eq)]
+enum ShortcutReject {
+    MissingTarget,
+    MissingIcon,
+}
+
+/// Validate a shortcut's target and icon before writing the `.lnk`.
+///
+/// Upstream builds an `System.IO.FileInfo` for each and rejects it when
+/// `!$target.Exists` / `$icon.Exists`; `Path::is_file` is the same predicate
+/// (a directory is not a valid target).
+fn reject_shortcut(target: &Path, icon: Option<&Path>) -> Option<ShortcutReject> {
+    if !target.is_file() {
+        return Some(ShortcutReject::MissingTarget);
+    }
+    if icon.is_some_and(|icon| !icon.is_file()) {
+        return Some(ShortcutReject::MissingIcon);
+    }
+    None
+}
+
 /// Add shortcut(s) for a given package.
 pub fn add(session: &Session, package: &Package) -> Fallible<()> {
     if let Some(shortcuts) = package.manifest().shortcuts() {
-        let apps_dir = session.apps_dir();
         let shortcut_dir = shortcut_dir(session.is_global());
 
         // Ensure shortcut dir exists
@@ -98,9 +122,15 @@ pub fn add(session: &Session, package: &Package) -> Fallible<()> {
 
         // Runtime entry dir: `current` junction, or the version dir under
         // `NO_JUNCTION` (upstream `create_startmenu_shortcuts` receives the
-        // `link_current` result).
+        // `link_current` result as `$dir`, lib/shortcuts.ps1:2,5).
         let version = package.effective_version();
-        let version_dir = session.current_dir_name(&version);
+        let dir = session
+            .app_dir(package.name())
+            .join(session.current_dir_name(&version));
+        // `$original_dir` is the pre-`link_current` reference — the real
+        // version directory (lib/install.ps1:49) — and `$persist_dir` the
+        // package's persist dir; both feed the arguments substitution.
+        let original_dir = session.versioned_dir(package.name(), &version);
 
         if let Some(tx) = session.emitter() {
             let _ = tx.try_send(Event::PackageShortcutAddStart);
@@ -115,23 +145,46 @@ pub fn add(session: &Session, package: &Package) -> Fallible<()> {
             //   [1] = display name in start menu
             //   [2] = optional arguments
             //   [3] = optional icon path (relative to package dir)
-            let target = apps_dir
-                .join(package.name())
-                .join(version_dir)
-                .join(shortcut[0]);
+            let target = dir.join(shortcut[0]);
             let target_str = target.to_string_lossy().into_owned();
+            let target_name = target
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
 
-            let args = shortcut.get(2).map(|s| s.to_string());
-            let icon = shortcut.get(3).map(|s| {
-                apps_dir
-                    .join(package.name())
-                    .join(version_dir)
-                    .join(s)
-                    .to_string_lossy()
-                    .into_owned()
+            // Upstream substitutes the three path vars in `arguments`
+            // (lib/shortcuts.ps1:17) with the same values it hands to `shim`
+            // (lib/install.ps1:191); reuse the shared expander so the token
+            // table cannot drift from the installer/notes one.
+            let args = shortcut.get(2).map(|s| {
+                expand_scoop_str_with_dirs(s, session, package, &dir, &original_dir, "install")
             });
+            let icon = shortcut.get(3).map(|s| dir.join(s));
 
             let link_path = shortcut_link_path(&shortcut_dir, shortcut[1]);
+
+            // Upstream validates the target and the icon *before* touching the
+            // .lnk (lib/shortcuts.ps1:32-39): each failure prints and returns
+            // without creating anything. Writing the shortcut anyway leaves a
+            // dead .lnk behind.
+            if let Some(reject) = reject_shortcut(&target, icon.as_deref()) {
+                let message = match reject {
+                    ShortcutReject::MissingTarget => hok_i18n::t!(
+                        "cmd.shortcut_target_missing",
+                        name = shortcut[1],
+                        file = target_name,
+                        target = target_str
+                    ),
+                    ShortcutReject::MissingIcon => hok_i18n::t!(
+                        "cmd.shortcut_icon_missing",
+                        name = shortcut[1],
+                        file = target_name,
+                        icon = icon.as_deref().unwrap_or(Path::new("")).display()
+                    ),
+                };
+                session.output().warn(message);
+                continue;
+            }
 
             // Overwrite existing .lnk. Warn only when it belongs to a
             // different package; same-package shortcuts (e.g. on update) and
@@ -149,7 +202,12 @@ pub fn add(session: &Session, package: &Package) -> Fallible<()> {
                 }
             }
 
-            create_shortcut(&target_str, &link_path, args, icon)?;
+            create_shortcut(
+                &target_str,
+                &link_path,
+                args,
+                icon.map(|p| p.to_string_lossy().into_owned()),
+            )?;
 
             if let Some(tx) = session.emitter() {
                 let name = link_path.file_name().unwrap().to_str().unwrap().to_owned();
@@ -574,5 +632,42 @@ mod tests {
         std::fs::write(&link, bytes).unwrap();
         assert_eq!(shortcut_owner_package(&link).as_deref(), Some("git"));
         let _ = std::fs::remove_file(&link);
+    }
+
+    /// B4: upstream validates the target and the icon before writing anything
+    /// (lib/shortcuts.ps1:32-39); the target is checked first, and a directory
+    /// is not a valid target (`FileInfo.Exists` is false for one).
+    #[test]
+    fn test_reject_shortcut_matches_upstream_guards() {
+        let root = std::env::temp_dir().join("hok_shortcut_reject");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let target = root.join("app.exe");
+        let icon = root.join("app.ico");
+
+        // Both missing: the target guard fires first.
+        assert_eq!(
+            reject_shortcut(&target, Some(&icon)),
+            Some(ShortcutReject::MissingTarget)
+        );
+
+        std::fs::write(&target, b"MZ").unwrap();
+        assert_eq!(
+            reject_shortcut(&target, Some(&icon)),
+            Some(ShortcutReject::MissingIcon)
+        );
+        // No icon declared at all is not a failure.
+        assert_eq!(reject_shortcut(&target, None), None);
+
+        std::fs::write(&icon, b"ico").unwrap();
+        assert_eq!(reject_shortcut(&target, Some(&icon)), None);
+
+        // A directory is not a file target.
+        assert_eq!(
+            reject_shortcut(&root, None),
+            Some(ShortcutReject::MissingTarget)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

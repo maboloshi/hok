@@ -430,6 +430,8 @@ cmd:
   installer_added_system_path: "安装程序将 '%{path}' 添加到了系统 PATH，你可能需要手动移除（需要管理员权限）。"
   installer_file_outside_dir: "清单错误：%{kind} %{path} 位于应用目录之外。"
   installer_file_missing: "%{kind} %{path} 缺失。"
+  shortcut_target_missing: "为 %{name}（%{file}）创建快捷方式失败：找不到 %{target}"
+  shortcut_icon_missing: "为 %{name}（%{file}）创建快捷方式失败：找不到图标 %{icon}"
   already_installed: "包 '%{name}' (%{version}) 已安装。\n请用 'hok update %{name}%{global}' 安装新版本。"
   suggests_install: "包 '%{pkg}' 建议安装 '%{names}'。"
   cache_total_label: "合计:"
