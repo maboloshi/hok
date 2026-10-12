@@ -48,6 +48,12 @@ pub struct ConfigBuilder {
     /// values from this file are merged in first, then hok's own file
     /// overrides them. Never written to.
     scoop_path: Option<PathBuf>,
+
+    /// Whether `$SCOOP` / `$SCOOP_GLOBAL` / `$SCOOP_CACHE` overlay the path
+    /// settings on read (see [`EnvPaths`]). On by default — that is upstream's
+    /// precedence; [`ConfigBuilder::without_env_paths`] is for a caller that
+    /// supplies a config path as the whole configuration.
+    env_path_overrides: bool,
 }
 
 impl Default for ConfigBuilder {
@@ -61,6 +67,7 @@ impl ConfigBuilder {
         Self {
             path: default::hok_config_path(),
             scoop_path: None,
+            env_path_overrides: true,
         }
     }
 
@@ -68,6 +75,7 @@ impl ConfigBuilder {
         Self {
             path: path.as_ref().to_owned(),
             scoop_path: self.scoop_path.clone(),
+            env_path_overrides: self.env_path_overrides,
         }
     }
 
@@ -76,7 +84,19 @@ impl ConfigBuilder {
         Self {
             path: self.path.clone(),
             scoop_path: Some(path.as_ref().to_owned()),
+            env_path_overrides: self.env_path_overrides,
         }
+    }
+
+    /// Take the supplied config path as the whole configuration: the roots in
+    /// it are not overlaid by `$SCOOP` / `$SCOOP_GLOBAL` / `$SCOOP_CACHE`.
+    ///
+    /// Every other builder path is also used by [`crate::Session::new`], the
+    /// ambient installation, where the environment *does* outrank the file
+    /// (upstream's `$env:SCOOP, (get_config ROOT_PATH), …` chain).
+    pub(crate) fn without_env_paths(mut self) -> ConfigBuilder {
+        self.env_path_overrides = false;
+        self
     }
 
     /// Load hok's own config file.
@@ -90,6 +110,12 @@ impl ConfigBuilder {
     /// Returns an error when neither file exists (matching the previous
     /// single-file behavior), or when the config fails to parse.
     pub fn load(&self) -> Fallible<Config> {
+        let env_paths = if self.env_path_overrides {
+            EnvPaths::from_env()
+        } else {
+            EnvPaths::none()
+        };
+
         // hok's own file exists: load it directly. Scoop's file is only
         // consulted on first run.
         if let Ok(value) = read_json_file(&self.path) {
@@ -97,6 +123,7 @@ impl ConfigBuilder {
             return Ok(Config {
                 path: self.path.clone(),
                 inner,
+                env_paths,
             });
         }
 
@@ -111,6 +138,7 @@ impl ConfigBuilder {
             return Ok(Config {
                 path: self.path.clone(),
                 inner,
+                env_paths,
             });
         }
 
@@ -149,6 +177,45 @@ pub struct Config {
 
     /// Inner config data.
     inner: ConfigInner,
+
+    /// The roots the ambient environment pins, resolved once when the config
+    /// is loaded. See [`EnvPaths`].
+    env_paths: EnvPaths,
+}
+
+/// The path settings `$SCOOP`, `$SCOOP_GLOBAL` and `$SCOOP_CACHE` pin.
+///
+/// Upstream resolves each root as `$env:SCOOP, (get_config ROOT_PATH), … |
+/// Where-Object { $_ } | Select-Object -First 1` (`lib/core.ps1:1375-1385`), so
+/// a set environment variable outranks the config file. hok keeps the file's
+/// own value untouched — it stays what `config` reads back and what `write`
+/// persists — and only overlays the environment on the read side.
+///
+/// An empty variable counts as unset, exactly like the candidate chain's
+/// `Where-Object { $_ }` filter.
+#[derive(Clone, Debug, Default)]
+struct EnvPaths {
+    root: Option<PathBuf>,
+    global: Option<PathBuf>,
+    cache: Option<PathBuf>,
+}
+
+impl EnvPaths {
+    /// The overrides of the current process environment.
+    fn from_env() -> Self {
+        Self {
+            root: default::env_root_path(),
+            global: default::env_global_path(),
+            cache: default::env_cache_path(),
+        }
+    }
+
+    /// No overrides: the config file alone decides. Used when a caller hands
+    /// the session an explicit config path, which is then the whole
+    /// configuration (see [`Session::new_with`](crate::Session::new_with)).
+    fn none() -> Self {
+        Self::default()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -354,19 +421,31 @@ impl FromStr for IsolatedPath {
 
 impl Config {
     /// Get the `cache` directory of Scoop.
+    ///
+    /// A set `$SCOOP_CACHE` outranks the `cache_path` setting, mirroring
+    /// upstream's `$env:SCOOP_CACHE, (get_config CACHE_PATH), "$scoopdir\cache"`
+    /// chain (`lib/core.ps1:1385`).
     #[inline]
     pub fn cache_path(&self) -> &Path {
-        self.cache_path.as_path()
+        self.env_paths
+            .cache
+            .as_deref()
+            .unwrap_or(self.inner.cache_path.as_path())
     }
 
     /// Get the root directory of Scoop.
     ///
     /// This is the root directory of a Scoop installation, by default the value
     /// is `$HOME/scoop`. It may be changed by setting the `SCOOP` environment
-    /// variable.
+    /// variable — which outranks the `root_path` setting, exactly like
+    /// upstream's `$env:SCOOP, (get_config ROOT_PATH), …` chain
+    /// (`lib/core.ps1:1375`).
     #[inline]
     pub fn root_path(&self) -> &Path {
-        self.root_path.as_path()
+        self.env_paths
+            .root
+            .as_deref()
+            .unwrap_or(self.inner.root_path.as_path())
     }
 
     /// Get the root directory of Scoop, or an error when it is unknown.
@@ -392,17 +471,22 @@ impl Config {
     /// Get the global root directory of Scoop.
     ///
     /// Globally installed apps are stored here. By default the value is
-    /// `$env:SCOOP_GLOBAL` or `C:\ProgramData\scoop`.
+    /// `$env:SCOOP_GLOBAL` or `C:\ProgramData\scoop`; a set `$SCOOP_GLOBAL`
+    /// outranks the `global_path` setting (`lib/core.ps1:1378`).
     #[inline]
     pub fn global_path(&self) -> &Path {
-        self.global_path.as_path()
+        self.env_paths
+            .global
+            .as_deref()
+            .unwrap_or(self.inner.global_path.as_path())
     }
 
     /// The built-in default root path: `$env:SCOOP`, else `$HOME/scoop`.
     ///
-    /// [`Config::root_path`] only reports it while the key is unset; this is
-    /// for the reader that must show the current value **and** the default
-    /// side by side (`hok config --all`'s default column).
+    /// [`Config::root_path`] reports this while neither the environment nor the
+    /// config file pins a root; this is for the reader that must show the
+    /// current value **and** the default side by side (`hok config --all`'s
+    /// default column).
     #[inline]
     pub fn default_root_path() -> PathBuf {
         default::root_path()
@@ -860,6 +944,7 @@ impl Default for Config {
         Config {
             path: default::hok_config_path(),
             inner,
+            env_paths: EnvPaths::from_env(),
         }
     }
 }
@@ -984,6 +1069,24 @@ mod default {
             .map(PathBuf::from)
     }
 
+    /// The root `$SCOOP` pins, normalized; `None` when unset or empty.
+    ///
+    /// The environment half of the candidate chain in [`root_path`], exposed
+    /// separately for the read-side override ([`super::EnvPaths`]).
+    pub(super) fn env_root_path() -> Option<PathBuf> {
+        env_path("SCOOP").map(normalize_path)
+    }
+
+    /// The global root `$SCOOP_GLOBAL` pins (see [`env_root_path`]).
+    pub(super) fn env_global_path() -> Option<PathBuf> {
+        env_path("SCOOP_GLOBAL").map(normalize_path)
+    }
+
+    /// The cache directory `$SCOOP_CACHE` pins (see [`env_root_path`]).
+    pub(super) fn env_cache_path() -> Option<PathBuf> {
+        env_path("SCOOP_CACHE").map(normalize_path)
+    }
+
     /// Join the given `path` to `$HOME` and return a new [`PathBuf`].
     ///
     /// Falls back to an empty path when `$HOME`/`USERPROFILE` is unset
@@ -996,20 +1099,41 @@ mod default {
             .unwrap_or_default()
     }
 
-    /// Get the default Scoop config path: `$HOME/.config/scoop/config.json`.
+    /// `$XDG_CONFIG_HOME`, else `$HOME/.config`: Scoop's configuration home.
+    ///
+    /// Upstream resolves it as `$configHome = $env:XDG_CONFIG_HOME,
+    /// "$env:USERPROFILE\.config" | Select-Object -First 1`
+    /// (`lib/core.ps1:1347`). This is deliberately *not*
+    /// [`internal::path::config_dir`], which prefers `%APPDATA%` — upstream
+    /// never looks for its config there, and following `%APPDATA%` would miss
+    /// (or invent) a Scoop config on a machine that sets `XDG_CONFIG_HOME`.
+    fn config_home_join<P: AsRef<Path>>(path: P) -> PathBuf {
+        env_path("XDG_CONFIG_HOME")
+            .unwrap_or_else(|| home_join(".config"))
+            .join(path.as_ref())
+    }
+
+    /// Get the default Scoop config path: `$XDG_CONFIG_HOME/scoop/config.json`,
+    /// else `$HOME/.config/scoop/config.json`.
     ///
     /// This is the *read-only compatibility source*: Scoop's own config file,
     /// used only for the first-run migration of supported keys into hok's
     /// own config file.
     #[inline]
     pub(super) fn scoop_config_path() -> PathBuf {
-        normalize_path(home_join(".config/scoop/config.json"))
+        normalize_path(config_home_join("scoop/config.json"))
     }
 
     /// Get the default hok config path: `$HOME/.config/hok/config.json`.
     ///
     /// hok's own config file — the only file hok ever writes to. It stores
     /// only the config keys hok actually supports.
+    ///
+    /// Unlike [`scoop_config_path`], this is pinned to `$HOME/.config`: the
+    /// `hok` directory next to Scoop's is hok's own documented deviation
+    /// (upstream has no such file at all), and moving it with
+    /// `$XDG_CONFIG_HOME` would strand the settings of anyone who already has
+    /// one there.
     #[inline]
     pub(super) fn hok_config_path() -> PathBuf {
         normalize_path(home_join(".config/hok/config.json"))
@@ -1566,6 +1690,9 @@ mod tests {
         let config = ConfigBuilder::new()
             .path(&hok)
             .scoop_path(&scoop)
+            // The migrated `root_path` is the point of this test; an inherited
+            // `$SCOOP` (this machine exports one) must not overlay it.
+            .without_env_paths()
             .load()
             .unwrap();
         // supported keys migrated
@@ -1672,7 +1799,11 @@ mod tests {
     /// layout directory against the current directory.
     #[test]
     fn require_root_path_rejects_an_empty_root() {
-        let mut config = Config::default();
+        // Isolate from the ambient `$SCOOP`: this test drives the *file's* root.
+        let mut config = Config {
+            env_paths: EnvPaths::none(),
+            ..Config::default()
+        };
 
         config.inner.root_path = PathBuf::new();
         let err = config.require_root_path().unwrap_err();
@@ -1684,5 +1815,40 @@ mod tests {
 
         config.inner.root_path = PathBuf::from(r"C:\scoop");
         assert_eq!(config.require_root_path().unwrap(), Path::new(r"C:\scoop"));
+    }
+
+    /// `$SCOOP` / `$SCOOP_GLOBAL` / `$SCOOP_CACHE` outrank the config file's
+    /// `root_path` / `global_path` / `cache_path`, and only overlay the read
+    /// side: the file's own values stay intact for `config` and `write`
+    /// (upstream's `$env:SCOOP, (get_config ROOT_PATH), …` chain).
+    #[test]
+    fn env_paths_overlay_the_config_file_roots() {
+        let mut config = Config {
+            env_paths: EnvPaths::none(),
+            ..Config::default()
+        };
+        config.inner.root_path = PathBuf::from(r"C:\config-root");
+        config.inner.global_path = PathBuf::from(r"C:\config-global");
+        config.inner.cache_path = PathBuf::from(r"C:\config-cache");
+
+        assert_eq!(config.root_path(), Path::new(r"C:\config-root"));
+        assert_eq!(config.global_path(), Path::new(r"C:\config-global"));
+        assert_eq!(config.cache_path(), Path::new(r"C:\config-cache"));
+
+        config.env_paths = EnvPaths {
+            root: Some(PathBuf::from(r"C:\env-root")),
+            global: Some(PathBuf::from(r"C:\env-global")),
+            cache: Some(PathBuf::from(r"C:\env-cache")),
+        };
+
+        // The environment wins on read…
+        assert_eq!(config.root_path(), Path::new(r"C:\env-root"));
+        assert_eq!(config.global_path(), Path::new(r"C:\env-global"));
+        assert_eq!(config.cache_path(), Path::new(r"C:\env-cache"));
+
+        // …while the file keeps what it held (they are what `write` persists).
+        assert_eq!(config.inner.root_path, PathBuf::from(r"C:\config-root"));
+        assert_eq!(config.inner.global_path, PathBuf::from(r"C:\config-global"));
+        assert_eq!(config.inner.cache_path, PathBuf::from(r"C:\config-cache"));
     }
 }

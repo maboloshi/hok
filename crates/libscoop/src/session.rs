@@ -222,6 +222,13 @@ impl Session {
 
     /// Create a new session with the given config path.
     ///
+    /// The supplied config file is the **whole** configuration: unlike
+    /// [`Session::new`], the ambient `$SCOOP` / `$SCOOP_GLOBAL` /
+    /// `$SCOOP_CACHE` variables do not overlay its `root_path` /
+    /// `global_path` / `cache_path`. Isolation therefore only has to pin the
+    /// roots in that file — a machine that exports `$SCOOP` (as this
+    /// project's own tests do not want to depend on) cannot redirect it.
+    ///
     /// # Returns
     ///
     /// A new session.
@@ -234,7 +241,12 @@ impl Session {
     where
         P: AsRef<Path>,
     {
-        let config = RwLock::new(ConfigBuilder::new().path(config_path).load()?);
+        let config = RwLock::new(
+            ConfigBuilder::new()
+                .path(config_path)
+                .without_env_paths()
+                .load()?,
+        );
 
         // Apply the `default_architecture` config as the process-wide
         // architecture override (Scoop's `Get-DefaultArchitecture` config path).
