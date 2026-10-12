@@ -940,7 +940,7 @@ impl Manifest {
     /// Host-dependent (reads the process architecture and, on ARM64
     /// hosts, the Windows build number) — the `*_for(arch)` accessors
     /// themselves are pure and deterministic.
-    fn effective_arch(&self) -> crate::internal::arch::Arch {
+    pub(crate) fn effective_arch(&self) -> crate::internal::arch::Arch {
         crate::internal::arch::Arch::supported(
             crate::internal::arch::Arch::current(),
             self.has_arm64(),

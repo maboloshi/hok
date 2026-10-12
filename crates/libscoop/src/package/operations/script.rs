@@ -594,11 +594,40 @@ pub fn expand_scoop_vars(
 }
 
 /// Expand Scoop-style variables in a single string (see [`expand_scoop_vars`]).
+///
+/// `$dir` and `$original_dir` both resolve to `working_dir`; callers that run
+/// **after** `link_current` — where upstream keeps `$dir` (the `current`
+/// junction) apart from `$original_dir` (the real version dir) — use
+/// [`expand_scoop_str_with_dirs`] instead.
 pub fn expand_scoop_str(
     s: &str,
     session: &Session,
     pkg: &Package,
     working_dir: &Path,
+    cmd: &str,
+) -> String {
+    expand_scoop_str_with_dirs(s, session, pkg, working_dir, working_dir, cmd)
+}
+
+/// Expand Scoop-style variables in a single string with **distinct** `$dir` and
+/// `$original_dir` values.
+///
+/// Upstream keeps two directories apart (lib/install.ps1:48-49,58): `$dir`
+/// starts as the real version directory, then `link_current` rebinds it to the
+/// `current` junction — `$original_dir` keeps the pre-link reference. Only
+/// expansions that run after `link_current` (post-install `notes`, shortcuts)
+/// can observe the difference; for everything else the two are the same path
+/// and [`expand_scoop_str`] is the right entry point.
+///
+/// This mirrors the PowerShell preamble of [`run_script`], which sets
+/// `$SCOOP_APP_DIR` (`$dir`) and `$SCOOP_APP_ORIGINAL_DIR` (`$original_dir`)
+/// from the same two values.
+pub fn expand_scoop_str_with_dirs(
+    s: &str,
+    session: &Session,
+    pkg: &Package,
+    dir: &Path,
+    original_dir: &Path,
     cmd: &str,
 ) -> String {
     let root_path = session.effective_root_path();
@@ -608,14 +637,15 @@ pub fn expand_scoop_str(
     let app = pkg.name();
     let bucket = script_bucket(pkg);
 
-    let working_dir_str = working_dir.to_string_lossy().to_string();
+    let dir_str = dir.to_string_lossy().to_string();
+    let original_dir_str = original_dir.to_string_lossy().to_string();
     let root_path_str = root_path.to_string_lossy().to_string();
     let persist_dir_str = persist_dir.to_string_lossy().to_string();
     let buckets_dir_str = buckets_dir.to_string_lossy().to_string();
 
     let mut s = s.to_string();
     // Longer/replace more specific patterns first to avoid partial overlap
-    s = s.replace("$original_dir", &working_dir_str);
+    s = s.replace("$original_dir", &original_dir_str);
     s = s.replace("$persist_dir", &persist_dir_str);
     s = s.replace("$bucketsdir", &buckets_dir_str);
     s = s.replace("$scoopdir", &root_path_str);
@@ -631,8 +661,52 @@ pub fn expand_scoop_str(
         if session.is_global() { "true" } else { "false" },
     );
     s = s.replace("$cmd", cmd);
-    s = s.replace("$dir", &working_dir_str);
+    s = s.replace("$dir", &dir_str);
     s
+}
+
+/// Whether `check` equals `dir` or sits under it — Scoop's `is_in_dir`
+/// (lib/core.ps1:695-704).
+///
+/// Both sides are first made absolute (a relative path resolves against the
+/// CWD, upstream's `Get-AbsolutePath`) and have `.`/`..` removed; the
+/// comparison is then case-insensitive (Windows path semantics). A different
+/// drive has no relative form, so it counts as outside.
+fn is_in_dir(dir: &Path, check: &Path) -> bool {
+    let absolute = |p: &Path| match std::path::absolute(p) {
+        Ok(abs) => internal::path::normalize_path(abs),
+        Err(_) => internal::path::normalize_path(p),
+    };
+    let dir = absolute(dir);
+    let check = absolute(check);
+    match internal::path::relative_to(&dir, &check) {
+        Some(rel) => {
+            !rel.is_absolute()
+                && !rel
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir)
+        }
+        None => false,
+    }
+}
+
+/// Whether an `installer.file` / `uninstaller.file` names a PowerShell script.
+///
+/// Upstream branches on `$progName.EndsWith('.ps1')` (lib/install.ps1:123) —
+/// PowerShell's `EndsWith` is ordinal, but the guard here is case-insensitive
+/// to match how Windows resolves the file itself.
+fn is_ps1_file(file: &str) -> bool {
+    file.to_ascii_lowercase().ends_with(".ps1")
+}
+
+/// Scoop prints the hook type title-cased in its guard messages
+/// (`(Get-Culture).TextInfo.ToTitleCase($type)`, lib/install.ps1:113-115).
+fn title_case(name: &str) -> String {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
 }
 
 /// Run a manifest `installer.file` / `uninstaller.file` executable via
@@ -654,9 +728,35 @@ pub fn run_installer_file(
 ) -> Fallible<()> {
     debug!("run_installer_file: {} - {}.file", package.name(), stage);
     let exe_path = working_dir.join(file);
+    // Upstream guards the resolved hook program *before* running it
+    // (lib/install.ps1:112-116): a program outside the app directory aborts,
+    // and a missing one aborts too. Without the guards a manifest path such as
+    // `..\..\evil.exe` would be executed, and a missing file surfaced only as
+    // an opaque spawn error.
+    let kind = title_case(stage);
+    if !is_in_dir(working_dir, &exe_path) {
+        return Err(Error::Custom(
+            hok_i18n::t!(
+                "cmd.installer_file_outside_dir",
+                kind = kind,
+                path = exe_path.display()
+            )
+            .to_string(),
+        ));
+    }
+    if !exe_path.exists() {
+        return Err(Error::Custom(
+            hok_i18n::t!(
+                "cmd.installer_file_missing",
+                kind = kind,
+                path = exe_path.display()
+            )
+            .to_string(),
+        ));
+    }
     let expanded = expand_scoop_vars(raw_args, session, package, working_dir, cmd);
     let args: Vec<&str> = expanded.iter().map(|s| s.as_str()).collect();
-    let exit_code = if file.to_ascii_lowercase().ends_with(".ps1") {
+    let exit_code = if is_ps1_file(file) {
         // Upstream runs .ps1 installer/uninstaller files in-process
         // (`& $progName @fnArgs`, lib/install.ps1:127-128) — ShellExecute
         // would just open the script in an editor. Run via PowerShell.
@@ -737,9 +837,12 @@ pub async fn run_hook(
             resolved
         );
         run_installer_file(session, package, dir, hook, cmd, &resolved, &raw_args)?;
-        // Don't remove the hook file when `keep` is set (Scoop order:
-        // `!$installer.keep` -> Remove-Item, lib/install.ps1).
-        if !keep {
+        // Upstream removes the hook program only in the external-command
+        // branch and only when `keep` is unset (lib/install.ps1:125-137): a
+        // `.ps1` hook runs in-process (`& $progName`) and is **never** deleted,
+        // so a reinstall/reset can run it again. Deleting it here left the
+        // second run with a missing script.
+        if !keep && !is_ps1_file(&resolved) {
             let hook_path = dir.join(&resolved);
             if hook_path.exists() {
                 std::fs::remove_file(&hook_path)?;
@@ -2199,5 +2302,179 @@ Write-Host 'ALIAS-OK'
                 root.to_string_lossy()
             )
         );
+    }
+
+    /// `is_in_dir` mirrors Scoop's `is_in_dir` (lib/core.ps1:695-704): equality
+    /// counts, containment is case-insensitive (Windows paths), and a `..`
+    /// escape or another drive is outside.
+    #[test]
+    fn test_is_in_dir() {
+        let dir = std::path::Path::new(r"C:\scoop\apps\pkg\1.0.0");
+        assert!(is_in_dir(dir, dir), "the directory itself is inside");
+        assert!(is_in_dir(dir, &dir.join("sub").join("a.exe")));
+        assert!(
+            is_in_dir(
+                std::path::Path::new(r"C:\scoop\apps\PKG\1.0.0"),
+                &dir.join("a.exe")
+            ),
+            "comparison must be case-insensitive"
+        );
+        assert!(!is_in_dir(
+            dir,
+            std::path::Path::new(r"C:\scoop\apps\pkg\2.0.0\a.exe")
+        ));
+        assert!(
+            !is_in_dir(dir, &dir.join("..").join("..").join("..").join("evil.exe")),
+            "a `..` escape must normalize out of the directory"
+        );
+        assert!(!is_in_dir(dir, std::path::Path::new(r"D:\elsewhere\a.exe")));
+        // A relative pair resolves against the CWD on both sides (upstream
+        // `Get-AbsolutePath`), so containment still holds.
+        assert!(is_in_dir(
+            std::path::Path::new("apps"),
+            std::path::Path::new(r"apps\pkg\a.exe")
+        ));
+        assert!(!is_in_dir(
+            std::path::Path::new("apps"),
+            std::path::Path::new(r"other\a.exe")
+        ));
+    }
+
+    /// A `.ps1` hook is the in-process branch upstream never deletes
+    /// (lib/install.ps1:123-124,135-137); the check must ignore case.
+    #[test]
+    fn test_is_ps1_file() {
+        assert!(is_ps1_file("setup.ps1"));
+        assert!(is_ps1_file("Setup.PS1"));
+        assert!(!is_ps1_file("setup.exe"));
+        assert!(!is_ps1_file(""));
+    }
+
+    /// `expand_scoop_str_with_dirs` must keep `$dir` (the post-`link_current`
+    /// junction) apart from `$original_dir` (the real version dir), while the
+    /// legacy [`expand_scoop_str`] keeps both equal.
+    #[test]
+    fn test_expand_scoop_str_with_dirs_keeps_dir_and_original_dir_apart() {
+        let (session, pkg, version_dir, tmp) = setup_expand_scoop_vars_test("dirs_split");
+        let root = &tmp.0;
+        let runtime_dir = root.join("apps").join("test-pkg").join("current");
+
+        let out = expand_scoop_str_with_dirs(
+            "$dir | $original_dir",
+            &session,
+            &pkg,
+            &runtime_dir,
+            &version_dir,
+            "install",
+        );
+        assert_eq!(
+            out,
+            format!(
+                "{} | {}",
+                runtime_dir.to_string_lossy(),
+                version_dir.to_string_lossy()
+            )
+        );
+
+        // The two-value wrapper stays the "same value twice" form.
+        assert_eq!(
+            expand_scoop_str(
+                "$dir|$original_dir",
+                &session,
+                &pkg,
+                &version_dir,
+                "install"
+            ),
+            format!(
+                "{}|{}",
+                version_dir.to_string_lossy(),
+                version_dir.to_string_lossy()
+            )
+        );
+    }
+
+    /// B3: a hook program outside the app directory aborts before any process
+    /// is spawned (upstream `is_in_dir` guard, lib/install.ps1:112-113).
+    #[test]
+    fn test_run_installer_file_rejects_outside_dir() {
+        let (session, pkg, working_dir, tmp) = setup_expand_scoop_vars_test("outside_dir");
+        let root = &tmp.0;
+        // A real file outside the app dir, so only the containment guard can
+        // produce the failure.
+        std::fs::write(root.join("evil.exe"), b"MZ").unwrap();
+
+        let err = run_installer_file(
+            &session,
+            &pkg,
+            &working_dir,
+            "installer",
+            "install",
+            r"..\..\..\evil.exe",
+            &[],
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("outside the app directory"),
+            "expected the is_in_dir guard, got: {msg}"
+        );
+    }
+
+    /// B3: a missing hook program aborts with upstream's `is missing.` message
+    /// (`Test-Path` guard, lib/install.ps1:114-115).
+    #[test]
+    fn test_run_installer_file_rejects_missing_file() {
+        let (session, pkg, working_dir, _tmp) = setup_expand_scoop_vars_test("missing_file");
+        let err = run_installer_file(
+            &session,
+            &pkg,
+            &working_dir,
+            "uninstaller",
+            "uninstall",
+            "setup.exe",
+            &[],
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Uninstaller") && msg.contains("is missing"),
+            "expected the Test-Path guard, got: {msg}"
+        );
+    }
+
+    /// B3: upstream runs `.ps1` hooks in-process and **never** deletes them
+    /// (lib/install.ps1:123-124); deleting unconditionally left a
+    /// reinstall/reset without its script.
+    #[tokio::test]
+    async fn run_hook_keeps_ps1_file_without_keep_flag() {
+        if !pwsh_available() {
+            return;
+        }
+        let root = crate::test_utils::tmpdir("run_hook_ps1_keep");
+        let session = crate::test_utils::test_session(&root);
+        let dir = root.join("app");
+        std::fs::create_dir_all(&dir).unwrap();
+        let hook = dir.join("installer.ps1");
+        std::fs::write(&hook, "Write-Host 'hook ran'\r\n").unwrap();
+
+        run_hook(
+            &session,
+            &test_pkg(),
+            &dir,
+            "installer",
+            "install",
+            Some("installer.ps1"),
+            None,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            hook.exists(),
+            "a .ps1 hook must survive the run (upstream never deletes it)"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
