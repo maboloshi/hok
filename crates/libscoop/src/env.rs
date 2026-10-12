@@ -31,6 +31,7 @@
 //!   requires administrator privileges.
 
 use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 
 use crate::{
     Error, Event, Session, config,
@@ -63,50 +64,29 @@ pub fn add(session: &Session, package: &Package) -> Fallible<()> {
     // Add environment path (Scoop order: env_add_path first, then env_set)
     if let Some(env_add_path) = package.manifest().env_add_path() {
         require_env_privileges(session, package)?;
-        let env_path_name = match config.use_isolated_path() {
-            Some(config::IsolatedPath::Named(name)) => name.to_owned(),
-            Some(config::IsolatedPath::Boolean(true)) => "SCOOP_PATH".to_owned(),
-            _ => "PATH".to_owned(),
-        };
-        let mut paths = internal::env::get_path_like_env(&env_path_name, scope)?;
+        let env_path_name = isolated_env_var_name(&config);
+        let app_dir = app_path.join(version);
+
+        // Under an isolated path the app dirs live in a variable ordinary
+        // processes do not read, so `PATH` itself must carry a reference to
+        // it — upstream adds the literal `%<VAR>%` first
+        // (`lib/install.ps1:313-315`).
+        if env_path_name != "PATH" {
+            let reference = [PathBuf::from(format!("%{env_path_name}%"))];
+            let injected = internal::env::add_path("PATH", &reference, scope, false)?;
+            announce_path_additions(session, &injected);
+        }
 
         if let Some(tx) = session.emitter() {
             let _ = tx.try_send(Event::PackageEnvPathAddStart);
         }
 
-        let add_paths = env_add_path
-            .into_iter()
-            .map(|p| internal::path::normalize_path(app_path.join(version).join(p)))
-            .collect::<Vec<_>>();
-
-        // Lowercase forms for the case-insensitive dedup below (Scoop's
-        // Add-Path matches case-insensitively via `-like`).
-        let add_path_lower = add_paths
-            .iter()
-            .map(|p| p.to_string_lossy().to_lowercase())
-            .collect::<Vec<_>>();
-        let mut existing_lower = paths
-            .iter()
-            .map(|p| {
-                internal::path::normalize_path(p)
-                    .to_string_lossy()
-                    .to_lowercase()
-            })
-            .collect::<Vec<_>>();
-
-        // Prepend each new path once, keeping manifest order (mirrors Scoop's
-        // Add-Path, which places the new paths before the existing ones).
-        for (idx, p) in add_paths.iter().enumerate() {
-            if existing_lower.contains(&add_path_lower[idx]) {
-                continue;
-            }
-            paths.insert(0, p.clone());
-            existing_lower.push(add_path_lower[idx].clone());
-        }
-
-        let updated = std::env::join_paths(paths).map_err(|e| Error::Custom(e.to_string()))?;
-
-        internal::env::set(&env_path_name, Some(&updated), scope)?;
+        // Upstream passes `-Force`, so an entry that is already present is
+        // re-asserted at the front instead of being skipped
+        // (`lib/install.ps1:317`).
+        let entries = env_add_path_entries(&env_add_path, &app_dir);
+        let added = internal::env::add_path(&env_path_name, &entries, scope, true)?;
+        announce_path_additions(session, &added);
 
         if let Some(tx) = session.emitter() {
             let _ = tx.try_send(Event::PackageEnvPathAddDone);
@@ -120,14 +100,18 @@ pub fn add(session: &Session, package: &Package) -> Fallible<()> {
 
         for (key, value) in env_set {
             let expanded = expand_scoop_vars(&[value.as_str()], session, package, &working_dir, "");
+            // Upstream resolves the value through `ExpandString`
+            // (`lib/install.ps1:336`), which also expands `$env:NAME`
+            // references inside it.
+            let expanded = expand_env_vars(&expanded[0]);
             if let Some(tx) = session.emitter() {
                 let _ = tx.try_send(Event::PackageEnvVarSet {
                     name: key.clone(),
-                    value: expanded[0].clone(),
+                    value: expanded.clone(),
                     global,
                 });
             }
-            internal::env::set(key, Some(&OsString::from(expanded[0].clone())), scope)?;
+            internal::env::set(key, Some(&OsString::from(expanded)), scope)?;
         }
     }
 
@@ -173,27 +157,18 @@ fn remove_impl(
     if let Some(env_add_path) = manifest.env_add_path() {
         require_env_privileges(session, package)?;
         let config = session.config();
-        let env_path_name = match config.use_isolated_path() {
-            Some(config::IsolatedPath::Named(name)) => name.to_owned(),
-            Some(config::IsolatedPath::Boolean(true)) => "SCOOP_PATH".to_owned(),
-            _ => "PATH".to_owned(),
-        };
+        let env_path_name = isolated_env_var_name(&config);
         let app_path = session.app_dir(package.name());
 
         if let Some(tx) = session.emitter() {
             let _ = tx.try_send(Event::PackageEnvPathRemoveStart);
         }
 
-        let env_add_path = env_add_path
-            .into_iter()
-            .map(|p| internal::path::normalize_path(app_path.join(version).join(p)))
-            .collect::<Vec<_>>();
-
-        // Lowercase forms for the case-insensitive match below.
-        let add_path_lower = env_add_path
-            .iter()
-            .map(|p| p.to_string_lossy().to_lowercase())
-            .collect::<Vec<_>>();
+        // The same `env_add_path_entries` filtering as the install side:
+        // upstream computes the paths identically in `env_rm_path`
+        // (`lib/install.ps1:325`), so an entry the install never wrote can
+        // never be removed.
+        let env_add_path = env_add_path_entries(&env_add_path, &app_path.join(version));
 
         // Mirrors Scoop's `env_rm_path`: always clean the default `PATH`,
         // and also the isolated env var when it differs (USE_ISOLATED_PATH).
@@ -203,25 +178,7 @@ fn remove_impl(
         }
 
         for target in targets {
-            let mut paths = internal::env::get_path_like_env(&target, scope)?;
-
-            // Scoop matches case-insensitively (`-like`); normalize both sides
-            // so separator and `.`/`..` differences don't leak entries.
-            paths.retain(|p| {
-                let norm = internal::path::normalize_path(p)
-                    .to_string_lossy()
-                    .to_lowercase();
-                !add_path_lower.contains(&norm)
-            });
-
-            if paths.is_empty() {
-                // Scoop's Set-EnvVar deletes the variable when the value is empty.
-                internal::env::set(&target, None, scope)?;
-            } else {
-                let updated =
-                    std::env::join_paths(paths).map_err(|e| Error::Custom(e.to_string()))?;
-                internal::env::set(&target, Some(&updated), scope)?;
-            }
+            internal::env::remove_path(&target, &env_add_path, scope)?;
         }
 
         if let Some(tx) = session.emitter() {
@@ -280,32 +237,17 @@ pub fn ensure_install_dir_not_in_path(
         EnvScope::User
     };
 
-    let dir = internal::path::normalize_path(install_dir);
-    let dir_lower = dir.to_string_lossy().to_lowercase();
-    let is_in_or_sub = |p: &std::path::Path| -> bool {
-        let ps = internal::path::normalize_path(p)
-            .to_string_lossy()
-            .to_lowercase();
-        ps == dir_lower || ps.starts_with(&format!("{dir_lower}\\"))
-    };
-
-    let mut paths = internal::env::get_path_like_env("PATH", scope)?;
-    let removed: Vec<std::path::PathBuf> =
-        paths.iter().filter(|p| is_in_or_sub(p)).cloned().collect();
-    if !removed.is_empty() {
-        for p in &removed {
-            session
-                .output()
-                .info(hok_i18n::t!("cmd.installer_added_path", path = p.display()));
-        }
-        paths.retain(|p| !is_in_or_sub(p));
-        let updated = std::env::join_paths(&paths).map_err(|e| Error::Custom(e.to_string()))?;
-        internal::env::set("PATH", Some(&updated), scope)?;
+    let removed =
+        internal::env::remove_path_matching("PATH", scope, |p| is_in_dir(install_dir, p))?;
+    for p in &removed {
+        session
+            .output()
+            .info(hok_i18n::t!("cmd.installer_added_path", path = p.display()));
     }
 
     if !session.is_global()
         && let Ok(sys_paths) = internal::env::get_path_like_env("PATH", EnvScope::Global)
-        && let Some(p) = sys_paths.iter().find(|p| is_in_or_sub(p))
+        && let Some(p) = sys_paths.iter().find(|p| is_in_dir(install_dir, p))
     {
         session.output().warn(hok_i18n::t!(
             "cmd.installer_added_system_path",
@@ -314,4 +256,347 @@ pub fn ensure_install_dir_not_in_path(
     }
 
     Ok(())
+}
+
+// ─── PATH helpers shared by the env hooks and `config set` ─────────────────
+
+/// The environment variable that receives app paths, derived from
+/// `use_isolated_path` (upstream `$scoopPathEnvVar`, `lib/core.ps1:1388-1392`):
+/// `PATH` when unset/off, `SCOOP_PATH` when `true`, otherwise the configured
+/// name (which hok stores lower-cased; Windows variable names are
+/// case-insensitive).
+fn isolated_env_var_name(config: &config::Config) -> String {
+    match config.use_isolated_path() {
+        Some(config::IsolatedPath::Named(name)) => name.to_owned(),
+        Some(config::IsolatedPath::Boolean(true)) => "SCOOP_PATH".to_owned(),
+        _ => "PATH".to_owned(),
+    }
+}
+
+/// [`isolated_env_var_name`] from a raw `use_isolated_path` value read back
+/// from the config file (rendered as a string); an empty or absent value means
+/// "off". Used for the *previous* value, which the migration needs.
+fn isolated_env_var_name_of(value: Option<&str>) -> String {
+    let Some(value) = value.filter(|value| !value.is_empty()) else {
+        return "PATH".to_owned();
+    };
+    match value.parse::<config::IsolatedPath>() {
+        Ok(config::IsolatedPath::Named(name)) => name,
+        Ok(config::IsolatedPath::Boolean(true)) => "SCOOP_PATH".to_owned(),
+        _ => "PATH".to_owned(),
+    }
+}
+
+/// Whether `check` is `dir` itself or lives under it, mirroring upstream
+/// `is_in_dir` (`lib/core.ps1`): both sides are lexically normalized and
+/// compared case-insensitively, and a child must be separated by a directory
+/// separator (so `<dir>2` does not count as inside `<dir>`).
+fn is_in_dir(dir: &Path, check: &Path) -> bool {
+    let dir = internal::path::normalize_path(dir)
+        .to_string_lossy()
+        .to_lowercase();
+    let check = internal::path::normalize_path(check)
+        .to_string_lossy()
+        .to_lowercase();
+    check == dir || check.starts_with(&format!("{}\\", dir.trim_end_matches('\\')))
+}
+
+/// The PATH entries a manifest's `env_add_path` describes, exactly as upstream
+/// computes them (`lib/install.ps1:316`): empty entries are dropped, the rest
+/// are resolved against the install dir, and anything that lands outside that
+/// dir is rejected.
+fn env_add_path_entries(entries: &[&str], dir: &Path) -> Vec<PathBuf> {
+    entries
+        .iter()
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| internal::path::normalize_path(dir.join(entry)))
+        .filter(|entry| is_in_dir(dir, entry))
+        .collect()
+}
+
+/// Report each path an `Add-Path` call wrote, mirroring upstream's
+/// unconditional `Write-Host "Adding <path> to your path."`
+/// (`lib/system.ps1:108-112`). Callers that pass upstream's `-Quiet` simply
+/// pass an empty slice.
+pub(crate) fn announce_path_additions(session: &Session, added: &[PathBuf]) {
+    let global = session.is_global();
+    for path in added {
+        let message = if global {
+            hok_i18n::t!("cmd.path_added_global", path = path.display())
+        } else {
+            hok_i18n::t!("cmd.path_added", path = path.display())
+        };
+        session.output().info(message);
+    }
+}
+
+// ─── `config set` side effects (upstream `Complete-ConfigChange`) ──────────
+
+/// Apply the side effects a `config set` has beyond writing the file,
+/// mirroring upstream `Complete-ConfigChange` (`lib/core.ps1:162-235`).
+///
+/// `value` is the raw value the user set (empty = unset) and `old_value` the
+/// rendered value from before the write, because the migration depends on
+/// which variable was in use *before* the switch.
+///
+/// - `use_isolated_path`: move the app-path entries between `PATH` and the
+///   isolated variable, adding/removing the `%<VAR>%` reference in `PATH` as
+///   needed. The user scope is always handled; the machine scope only with
+///   administrator rights (upstream's `is_admin` guard).
+/// - `use_sqlite_cache = true`: build the SQLite cache now (`Set-ScoopDB`).
+///
+/// This is an inherent method rather than a free function on purpose: the
+/// only caller is the CLI, and `libscoop`'s facade (`lib.rs`) is owned by a
+/// parallel change, so a new `pub use` cannot be added here.
+impl Session {
+    pub fn complete_config_change(
+        &self,
+        key: &str,
+        value: &str,
+        old_value: Option<&str>,
+    ) -> Fallible<()> {
+        match key {
+            "use_isolated_path" => {
+                let current = isolated_env_var_name_of(old_value);
+                let new = isolated_env_var_name(&self.config());
+                complete_isolated_path_change(self, &current, &new)
+            }
+            "use_sqlite_cache" if value == "true" => {
+                self.output().info(hok_i18n::t!("cmd.sqlite_cache_init"));
+                let conn = crate::package::manifest_cache::open(self)?;
+                crate::package::manifest_cache::populate(&conn, self)
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The `use_isolated_path` half of [`complete_config_change`]: turn isolation
+/// off (move the entries back into `PATH`, drop the variable) or on (move the
+/// `<root>\apps\*` entries into the new variable and reference it from
+/// `PATH`).
+fn complete_isolated_path_change(session: &Session, current: &str, new: &str) -> Fallible<()> {
+    if current.eq_ignore_ascii_case(new) {
+        // Upstream compares the raw config values, so `unset` → `false` (or
+        // any two spellings of the same variable) still runs the migration —
+        // and its "turn off" branch deletes the variable it resolved, which
+        // for `PATH` would delete the user's whole PATH. Comparing the
+        // resolved variable name avoids that.
+        return Ok(());
+    }
+
+    let config = session.config();
+    if new.eq_ignore_ascii_case("PATH") {
+        session.output().info(hok_i18n::t!("cmd.isolated_path_off"));
+        turn_isolated_path_off(current, EnvScope::User)?;
+        if session.is_admin() {
+            turn_isolated_path_off(current, EnvScope::Global)?;
+        }
+    } else {
+        session
+            .output()
+            .info(hok_i18n::t!("cmd.isolated_path_on", var = new));
+        turn_isolated_path_on(
+            current,
+            new,
+            EnvScope::User,
+            &config.root_path().join("apps"),
+        )?;
+        if session.is_admin() {
+            turn_isolated_path_on(
+                current,
+                new,
+                EnvScope::Global,
+                &config.global_path().join("apps"),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Move a variable's entries back into `PATH`, remove its `%<VAR>%`
+/// reference and delete the variable (upstream's "turn off" branch).
+fn turn_isolated_path_off(current: &str, scope: EnvScope) -> Fallible<()> {
+    let moved = internal::env::get_path_like_env(current, scope)?;
+    if moved.is_empty() {
+        return Ok(());
+    }
+
+    internal::env::add_path("PATH", &moved, scope, false)?;
+    let reference = [PathBuf::from(format!("%{current}%"))];
+    internal::env::remove_path("PATH", &reference, scope)?;
+    internal::env::set(current, None, scope)
+}
+
+/// Move every `<apps_root>\*` entry of `current` into `new`, reference `new`
+/// from `PATH`, and — when the old variable was not `PATH` itself — drop the
+/// now-unused variable (upstream's "turn on" branch).
+fn turn_isolated_path_on(
+    current: &str,
+    new: &str,
+    scope: EnvScope,
+    apps_root: &Path,
+) -> Fallible<()> {
+    let prefix = format!(
+        "{}\\",
+        internal::path::normalize_path(apps_root)
+            .to_string_lossy()
+            .trim_end_matches('\\')
+            .to_lowercase()
+    );
+    let moved = internal::env::remove_path_matching(current, scope, |candidate| {
+        internal::path::normalize_path(candidate)
+            .to_string_lossy()
+            .to_lowercase()
+            .starts_with(&prefix)
+    })?;
+    if moved.is_empty() {
+        return Ok(());
+    }
+
+    internal::env::add_path(new, &moved, scope, false)?;
+    let reference = [PathBuf::from(format!("%{new}%"))];
+    internal::env::add_path("PATH", &reference, scope, false)?;
+    if !current.eq_ignore_ascii_case("PATH") {
+        let old_reference = [PathBuf::from(format!("%{current}%"))];
+        internal::env::remove_path("PATH", &old_reference, scope)?;
+        internal::env::set(current, None, scope)?;
+    }
+    Ok(())
+}
+
+// ─── `$env:NAME` expansion for `env_set` ──────────────────────────────────
+
+/// Expand `$env:NAME` and `${env:NAME}` references in an `env_set` value, the
+/// part of PowerShell's `ExpandString` (`lib/install.ps1:336`) that values
+/// actually rely on. A reference to an unset variable expands to the empty
+/// string, as it does in PowerShell; anything that is not a well-formed
+/// reference is left verbatim.
+fn expand_env_vars(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut index = 0;
+    while index < value.len() {
+        if value.as_bytes()[index] == b'$'
+            && let Some((name, next)) = env_reference_at(value, index)
+        {
+            out.push_str(&std::env::var(&name).unwrap_or_default());
+            index = next;
+            continue;
+        }
+        let ch = value[index..].chars().next().unwrap_or_default();
+        out.push(ch);
+        index += ch.len_utf8();
+    }
+    out
+}
+
+/// The `$env:NAME`/`${env:NAME}` reference starting at `start` (which must be
+/// a `$`), as `(name, index just past the reference)`.
+fn env_reference_at(value: &str, start: usize) -> Option<(String, usize)> {
+    let rest = &value[start + 1..];
+    let (reference, consumed) = if let Some(braced) = rest.strip_prefix('{') {
+        let close = braced.find('}')?;
+        (&braced[..close], close + 2)
+    } else {
+        // `$env:NAME` ends at the first character a variable name cannot
+        // contain; `:` is kept so the `env` scope itself survives the scan.
+        let end = rest
+            .char_indices()
+            .find(|(_, ch)| !(ch.is_ascii_alphanumeric() || *ch == '_' || *ch == ':'))
+            .map(|(index, _)| index)
+            .unwrap_or(rest.len());
+        (&rest[..end], end)
+    };
+
+    let (scope, name) = reference.split_once(':')?;
+    if !scope.eq_ignore_ascii_case("env") || name.is_empty() {
+        return None;
+    }
+    Some((name.to_owned(), start + 1 + consumed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `env_set` values go through `$env:NAME` expansion (upstream's
+    /// `ExpandString`); unset names expand to nothing and everything that is
+    /// not a well-formed reference stays verbatim.
+    #[test]
+    fn expand_env_vars_resolves_env_references() {
+        assert_eq!(
+            expand_env_vars("x=$env:PATH"),
+            format!("x={}", std::env::var("PATH").unwrap_or_default())
+        );
+        assert_eq!(
+            expand_env_vars("x=${env:PATH}y"),
+            format!("x={}y", std::env::var("PATH").unwrap_or_default())
+        );
+        // Case-insensitive scope and name, like PowerShell variable names.
+        assert_eq!(
+            expand_env_vars("$ENV:PATH"),
+            std::env::var("PATH").unwrap_or_default()
+        );
+
+        // Unset → empty (PowerShell behaves the same), not left verbatim.
+        assert_eq!(expand_env_vars("[$env:HOK_UNSET_TEST_VAR_9B2]"), "[]");
+
+        // Not a reference: no colon, empty name, or not the `env` scope.
+        assert_eq!(expand_env_vars("100%"), "100%");
+        assert_eq!(expand_env_vars("$env:"), "$env:");
+        assert_eq!(expand_env_vars("${env:}"), "${env:}");
+        assert_eq!(expand_env_vars("$other:PATH"), "$other:PATH");
+        assert_eq!(expand_env_vars("$PATH"), "$PATH");
+    }
+
+    /// The `env_add_path` entry list is filtered the way upstream does it:
+    /// empty entries dropped, entries resolved against the install dir, and
+    /// anything escaping that dir rejected.
+    #[test]
+    fn env_add_path_entries_filters_to_the_install_dir() {
+        let dir = Path::new(r"C:\scoop\apps\foo\current");
+        assert_eq!(
+            env_add_path_entries(&["bin", "sub\\deep", "", "..\\..\\evil"], dir),
+            vec![
+                PathBuf::from(r"C:\scoop\apps\foo\current\bin"),
+                PathBuf::from(r"C:\scoop\apps\foo\current\sub\deep"),
+            ]
+        );
+        // A path that normalizes back out of the dir is rejected, but the
+        // dir itself and `dir\..`-relative forms that stay inside are kept.
+        assert_eq!(
+            env_add_path_entries(&["..\\current\\bin"], dir),
+            vec![PathBuf::from(r"C:\scoop\apps\foo\current\bin")]
+        );
+        assert!(env_add_path_entries(&["..\\other"], dir).is_empty());
+    }
+
+    /// `is_in_dir` is the upstream `is_in_dir` boundary: the dir itself
+    /// counts, a child must be separated by a separator, and the comparison
+    /// ignores case.
+    #[test]
+    fn is_in_dir_matches_upstream_boundaries() {
+        let dir = Path::new(r"C:\scoop\apps\foo\current");
+        assert!(is_in_dir(dir, dir));
+        assert!(is_in_dir(dir, Path::new(r"c:\SCOOP\apps\foo\current\bin")));
+        assert!(is_in_dir(
+            dir,
+            Path::new(r"C:\scoop\apps\foo\current\bin\..")
+        ));
+        // Same prefix, different component.
+        assert!(!is_in_dir(dir, Path::new(r"C:\scoop\apps\foo\current2")));
+        assert!(!is_in_dir(dir, Path::new(r"C:\scoop\apps\foo")));
+    }
+
+    /// `use_isolated_path` maps to the environment variable upstream's
+    /// `scoopPathEnvVar` would name: `PATH` off/unset, `SCOOP_PATH` for
+    /// `true`, the configured name otherwise.
+    #[test]
+    fn isolated_env_var_name_of_matches_config_semantics() {
+        assert_eq!(isolated_env_var_name_of(None), "PATH");
+        assert_eq!(isolated_env_var_name_of(Some("")), "PATH");
+        assert_eq!(isolated_env_var_name_of(Some("false")), "PATH");
+        assert_eq!(isolated_env_var_name_of(Some("true")), "SCOOP_PATH");
+        assert_eq!(isolated_env_var_name_of(Some("scoop_path")), "scoop_path");
+    }
 }
