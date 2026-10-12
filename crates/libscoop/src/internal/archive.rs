@@ -31,7 +31,14 @@ use tokio::sync::mpsc;
 /// Single source of truth for "is this a downloadable archive?" — also used
 /// by [`crate::package::operations::extract`] to decide which downloaded
 /// files to decompress, so the two lists cannot drift apart.
+///
+/// The extension match is **case-insensitive**: upstream picks the extractor
+/// with `switch -regex` (lib/decompress.ps1:25-48), which ignores case, so
+/// `Foo.ZIP` / `Setup.7Z` must be extracted rather than copied into the
+/// version directory as plain files.
 pub(crate) fn detect_format(filename: &str) -> Option<&'static str> {
+    let filename = filename.to_ascii_lowercase();
+    let filename = filename.as_str();
     if filename.ends_with(".7z") {
         return Some("7z");
     }
@@ -2332,6 +2339,14 @@ mod tests {
         assert_eq!(detect_format("foo.msi"), Some("msi"));
         assert_eq!(detect_format("foo.zst"), Some("zst"));
         assert_eq!(detect_format("foo.exe"), None);
+        // Upstream's `switch -regex` is case-insensitive (lib/decompress.ps1:25-48),
+        // so an uppercase extension must still be recognised as an archive —
+        // otherwise the download is copied into the version dir as a plain file.
+        assert_eq!(detect_format("Foo.ZIP"), Some("zip"));
+        assert_eq!(detect_format("Setup.7Z"), Some("7z"));
+        assert_eq!(detect_format("App.TAR.GZ"), Some("gz"));
+        assert_eq!(detect_format("App.MSI"), Some("msi"));
+        assert_eq!(detect_format("App.EXE"), None);
         // Renamed downloads (`#/dl.7z_`): the non-marker path still cannot
         // name them, which is exactly why a marker's declared format must
         // drive its extraction (X6).

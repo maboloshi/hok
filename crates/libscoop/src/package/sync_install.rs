@@ -833,6 +833,14 @@ async fn commit_one_install(
     // persist root, so non-admin users can write persisted data.
     persist::persist_permission(session, pkg)?;
 
+    // Runtime entry dir: the `current` junction, or the version dir under
+    // `NO_JUNCTION` — upstream's `$dir` after `link_current`
+    // (lib/install.ps1:58). `$original_dir` stays the real version dir
+    // (`working_dir`); the two are only equal before the link.
+    let runtime_dir = session
+        .app_dir(pkg.name())
+        .join(session.current_dir_name(&version));
+
     // 7. post_install (Scoop order: last hook). Runs with `$dir` = the
     // `current` junction (upstream `link_current` reassigns $dir), while
     // `$original_dir` stays the real version dir.
@@ -844,9 +852,6 @@ async fn commit_one_install(
             Some("post_install".to_owned()),
         );
         debug!("commit: {} v{} - post_install", pkg.name(), pkg.version());
-        let runtime_dir = session
-            .app_dir(pkg.name())
-            .join(session.current_dir_name(&version));
         operations::run_script(
             session,
             pkg,
@@ -868,14 +873,24 @@ async fn commit_one_install(
     }
 
     // Emit post-install notes if the manifest has them.
-    // Mirror Scoop's `show_notes` (install.ps1): substitute the Scoop path
-    // placeholders (`$dir`, `$original_dir`, `$persist_dir`, etc.) with real
-    // paths — full expansion via `expand_scoop_str` matches Scoop's
-    // `substitute` (all params, not just the three path vars).
+    // Mirror Scoop's `show_notes` (install.ps1:355-361): substitute the Scoop
+    // path placeholders with real paths. It receives the post-`link_current`
+    // `$dir` (the `current` junction) and the pre-link `$original_dir` (the
+    // real version dir) as **separate** values, so a note's `$dir` must not
+    // silently resolve to the version directory.
     if let Some(notes) = pkg.manifest().notes() {
         let notes_text = notes
             .iter()
-            .map(|n| operations::expand_scoop_str(n, session, pkg, &working_dir, "install"))
+            .map(|n| {
+                operations::expand_scoop_str_with_dirs(
+                    n,
+                    session,
+                    pkg,
+                    &runtime_dir,
+                    &working_dir,
+                    "install",
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n");
         if let Some(tx) = session.emitter() {
@@ -893,9 +908,7 @@ async fn commit_one_install(
     // The metadata dir mirrors the `$dir` upstream uses after `link_current`
     // (lib/install.ps1): the junction path with junctions, the version dir
     // under `NO_JUNCTION`.
-    let meta_dir = session
-        .app_dir(pkg.name())
-        .join(session.current_dir_name(&version));
+    let meta_dir = runtime_dir.clone();
 
     // 1. Copy manifest from bucket to <meta_dir>/scoop-manifest.json
     // (upstream `save_installed_manifest`, lib/manifest.ps1:123-132)
@@ -949,8 +962,13 @@ async fn commit_one_install(
     // 2. Write <meta_dir>/scoop-install.json
     // (upstream `save_install_info` stores architecture, url, bucket —
     //  lib/install.ps1:73; the architecture is the *selected* one, i.e.
-    //  after the `default_architecture` config and `-a/--arch` overrides)
-    let arch = crate::internal::arch::Arch::current().name();
+    //  after the `default_architecture` config and `-a/--arch` overrides, and
+    //  after `Get-SupportedArchitecture`'s ARM64 fallback, lib/install.ps1:27)
+    //
+    // Same `Get-SupportedArchitecture` fallback the manifest field selection
+    // applies ([`Manifest::effective_arch`]): on an ARM64 host whose manifest
+    // has no `arm64` variant, upstream records `64bit`/`32bit`, not `arm64`.
+    let arch = pkg.manifest().effective_arch().name();
     // `url`/`bucket` mirror upstream `save_install_info` (lib/install.ps1:73):
     // isolated installs record the manifest *source* as `url` (no bucket);
     // bucket installs record the bucket (no `url`). Null-valued fields are
