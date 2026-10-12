@@ -29,17 +29,30 @@ pub(crate) use internal::network::HeaderProfile;
 
 /// The GitHub token hok would send, or `None`.
 ///
-/// `Get-GitHubToken` (`lib/download.ps1:580-582`) prefers the environment
-/// variable and falls back to the config key, treating an empty value as
-/// absent. Every GitHub-authenticated request path resolves it here, so the
-/// "is a token configured?" question has one answer.
+/// `Get-GitHubToken` (`lib/download.ps1:589-591`) tries, in order,
+/// `$env:SCOOP_GH_TOKEN`, the `gh_token` config key, `$env:GH_TOKEN` and
+/// `$env:GITHUB_TOKEN`, taking the first non-empty one. Every
+/// GitHub-authenticated request path resolves it here, so the "is a token
+/// configured?" question has one answer.
 pub(crate) fn github_token(session: &Session) -> Option<String> {
     if let Ok(token) = std::env::var("SCOOP_GH_TOKEN")
         && !token.is_empty()
     {
         return Some(token);
     }
-    session.config().gh_token.clone().filter(|t| !t.is_empty())
+    if let Some(token) = session.config().gh_token.clone().filter(|t| !t.is_empty()) {
+        return Some(token);
+    }
+    // The provider-standard names come last, exactly like upstream — a token
+    // exported for `gh`/`hub` also authenticates hok's own API calls.
+    for name in ["GH_TOKEN", "GITHUB_TOKEN"] {
+        if let Ok(token) = std::env::var(name)
+            && !token.is_empty()
+        {
+            return Some(token);
+        }
+    }
+    None
 }
 
 /// Upstream's request header contract for one URL, resolved to owned values.
