@@ -29,7 +29,6 @@ Updated: 2026-10-12
 | **CA1** | `--dry-run`（uninstall → cleanup → install） | 下一批 | 验收 = 零副作用 | [`cli-additions-plan.md`](cli-additions-plan.md) |
 | **C1** | 官方独有 config 键的**剩余**真缺口 1 个：`show_manifest`（`use_external_7zip` 已于 2026-10-11 判为有意偏离，见 §5；`autostash_on_conflict` 已于 2026-10-09 落地） | 以后 | 单独立案：`show_manifest` 属安装前交互（新增交互面）。入口仍是 `ConfigInner` 加字段 + `set()` match + `list_all` | [`scoop-gap-status.md`](../audit/scoop-gap-status.md) |
 | **MS1** | 安装态解析的**决策后果**仍静默（回落路径本身已于 2026-10-11 在 `cleanup` 可见化）：`load_install_state` 把坏清单当"未安装"、`maybe_fill_upgradable` 当"不可升级" | 以后 | 需要给共享解析器加失败通道并贯穿 `Session`，调用点跨 7+ 模块（health/info/list/session/manifest_source/sync_remove/query）⇒ 单独一条工作流；判据与已覆盖部分见 [`2026-10-11-manifest-parse-visibility.md`](../../devlog/2026-10-11-manifest-parse-visibility.md) | H3 会话记录（2026-10-11） |
-| **X8** | `env_add_path` 安装侧对齐（空项过滤 + `is_in_dir` 越界过滤 + 已存在条目 `-Force` 前移） | 下一批 | 单点闭环，`crates/libscoop/src/env.rs` 的 `add` 分支（`:77-105`）；对标 `../Scoop/lib/install.ps1:316-317` + `lib/system.ps1:107`。验收 = 空串不再把版本目录本身写进 PATH、解析后落在应用目录外的条目被丢弃、已存在条目重新前移；卸载侧既有对齐不回退。2026-10-12 已拍板「对齐官方」 | [`command-deviation-audit-2026-09.md`](../audit/command-deviation-audit-2026-09.md) 的「未登记偏差补登」A8 |
 
 ## 3. 进行中
 

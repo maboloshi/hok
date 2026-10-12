@@ -3,7 +3,9 @@
 > **主题**：`checkup` 之外，hok 还有哪些**同名子命令**存在行为偏离。
 > **对照源**：本地官方源码 `../Scoop`（`libexec\scoop-*.ps1`、`lib\*.ps1`、`bin\*.ps1`，v0.5.3）；hok 侧为当前工作树（2026-09-12，HEAD `3d4969f`）。
 > **方式**：4 组并行子代理**静态读码**逐命令比对；除 §3「已人工复核项」外，行号可信，但结论**未逐条实测**。
-> **状态**：**当前有效**；S1（退出码口径）+ S13（安装/卸载批量行为）已于 2026-09-12 处置，逐条对应见 **§10**；其余条目仍待各自会话决策。
+> **状态**：**当前有效**；S1（退出码口径）+ S13（安装/卸载批量行为）已于 2026-09-12 处置，逐条对应见 **§10**；
+> 「未登记偏差补登」的 A/B 批次（横切层 + 安装/卸载引擎，除 B5）已于 2026-10-12 落地（`595bd57`），逐条见文末对应节；
+> 其余条目仍待各自会话决策。
 
 ---
 
@@ -809,6 +811,53 @@
 | `upstream-0.6.0-impact-2026-10.md:66,85` | `198818a` 行概括「hok 与上游同口径」 | 只对 `@version` pin 成立；同批 `10bdd5a5` 的「本地清单/URL 安装 `update` 重解析」未覆盖 | 补限定句并改指 **C1** |
 | `scoop-gap-status.md:26` | 「install_psmodule / ensure_install_dir_not_in_path / installer.keep / post_install $dir —— 复核确认已实现」 | `ensure_install_dir_not_in_path` 确实已实现，但同文件的 `env_add_path` 安装侧与 `.ps1` 保留语义未对齐 | 收窄该行范围并改指 **A8**、**B3** |
 
-**处置**：本节条目**均未修**。A8／B5 的处置决定已于 2026-10-12 拍板并登记进 `../plan/pending-tasks.md`
-（`X8` = 对齐官方待落地；`X9` = 有意偏离）；反向表 7 处待各自落地时同步回填。
-优先级建议：先 A1、B1 两条 P1。
+**处置**：A 组（A1–A9）与 B 组（B1–B4、B6–B8）已于 2026-10-12 落地，**`595bd57`**——
+逐条见下一节；**B5 保留为有意偏离**（`../plan/pending-tasks.md` 的 `X9`）。C 组（0.6.0 新增语义）与 D 组（工具面）
+仍**未修**，反向表 7 处待各自落地时同步回填。
+
+## 本轮处置：横切层 + 安装/卸载引擎 A/B 批次（2026-10-12）
+
+> **范围**：上一节「未登记偏差补登」的 **A1–A9 + B1–B4、B6–B8**（B5 不动）。
+> **分支 / worktree**：三条 worktree 并行——`fix/ab-crosscut-engine`（配置 / 网络 / bucket 缓存）、
+> `fix/ab-env-path`（PATH / 环境变量 / shim）、`fix/ab-install-engine`（安装引擎 / 清单语义）；
+> 逐个 merge 进集成分支后 `--ff-only` 落地主线 **`595bd57`**（各自 tip：`8c6c1e4` / `dba74f2` / `a736399`）。
+> **门禁**：`cargo test --workspace`（libscoop 911 passed / 0 failed，全部集成 target 绿）、
+> `cargo clippy --workspace --all-targets` 无告警、改动文件 rustfmt `--check` 干净。
+> **注册表/副作用实测**：注册表写入与迁移无法进单测（见文末「测试守卫」），故另做**受控 e2e**——
+> 备份 HKCU `Path` → 跑真二进制 → 断言 → 逐字节还原（含值类型）：shims 目录写 PATH、隔离 PATH
+> 开/关双向迁移、`use_sqlite_cache=true` 立即建库，三项均实测通过；`$XDG_CONFIG_HOME` 发现与
+> 「`$SCOOP` 压过配置键」另有 CLI 冒烟。
+
+| # | 处置 | 落点与说明 |
+|---|---|---|
+| A1 | **已修** | `shim::add` / `shim::add_custom` 均经 `persist_shims_dir` 把 shims 目录写进持久 PATH（用户域；`-g` 机器域），仅缺失时写并打印 `Adding … to your path.`；底层 `internal::env::add_path`。e2e 实测写入。 |
+| A2 | **已修** | `Config` 新增 `EnvPaths`：`$SCOOP`/`$SCOOP_GLOBAL`/`$SCOOP_CACHE` 在**读侧**覆盖配置文件同名键，文件值原样保留（仍是 `config` 回读与写盘的内容）；`Session::new_with` 显式路径不套覆盖（显式配置=完整配置，测试夹具因此免疫本机 `$SCOOP`）。守卫：`config.rs` 单测 + `tests/root_env_fallback.rs::env_scoop_outranks_the_config_root`。 |
+| A3 | **已修** | `internal::os::publish_env_change`（user32 `SendMessageTimeoutW` + `WM_SETTINGCHANGE`/`Environment`，`SMTO_ABORTIFHUNG`、5000ms，结果忽略）由 `internal::env::set` 每次成功写入后调用；新 FFI 已登记 [`unsafe-audit.md`](unsafe-audit.md)。e2e 未崩溃。 |
+| A4 | **已修** | 新增 `env::complete_config_change`（上游 `Complete-ConfigChange`）：`use_isolated_path` 开/关双向迁移（用户域恒做，机器域仅 admin）、`use_sqlite_cache=true` 立即 `manifest_cache::populate`；CLI 在 `config::set` 成功后调用。**有意偏离**：早退按"解析出的变量名"比较而非官方原始值——官方 `unset → false` 会进 turn-off 分支并 `Set-EnvVar -Name PATH`（无值）**删掉整条用户 PATH**。e2e 双向实测。 |
+| A5 | **已修** | 隔离变量 ≠ `PATH` 时先 `add_path("PATH", ["%<VAR>%"])`（`../Scoop/lib/install.ps1:313-315`），再写应用条目。e2e 实测。 |
+| A6 | **已修** | token 链补两跳：`SCOOP_GH_TOKEN` → config `gh_token` → `GH_TOKEN` → `GITHUB_TOKEN`（官方 `lib/download.ps1:589-591` 顺序）。 |
+| A7 | **已修** | `bucket add` 后 `manifest_cache::refresh_bucket`、`bucket rm` 后 `remove_bucket`（官方 `Set-ScoopDB` / `Remove-ScoopDBItem`）；**空缓存不建**（否则 `is_populated` 会让首次查询只建一个桶）、缓存关闭时不碰、首次 clone 已落盘故失败只 `tracing::warn`。 |
+| A8 | **已修** | `env_add_path_entries`（滤空项 + `is_in_dir` 越界过滤）→ `internal::env::add_path(..., force=true)`；卸载侧共用同一过滤（官方两侧同式）。沿官方 `-Force` 语义：每次安装为每个条目打印一行 `Adding …`。 |
+| A9 | **已修** | Scoop 配置发现改走 `$XDG_CONFIG_HOME` 优先（官方 `lib/core.ps1:1347`）。**hok 自身配置路径不动**（`~/.config/hok`，已登记的有意偏离；跟着 XDG 走会让既有设置原地失联）。冒烟实测 XDG 源被迁移。 |
+| B1 | **已修** | `resolve_shim_target`：`<app>\<ver>\<target>`（file）→ 裸 `target`（file）→ `resolve_in_path()`，全失败中止（`Error::ShimTargetMissing`）。**微偏离**：报错文案沿用既有变体（`command path does not exist: …`），非官方 `Can't shim '<target>': File doesn't exist.`——错误变体归 `error.rs`，本轮未动。 |
+| B2 | **已修** | `env_set` 值在既有 token 展开之上再走 `expand_env_vars`，展开 `$env:NAME` / `${env:NAME}`（未设为空串、畸形原文保留）；**只作用于 env_set**，未动 `installer.args` 等共享 token 面。 |
+| B3 | **已修** | `run_installer_file` 执行前补 `is_in_dir` 越界守卫与存在性守卫；`run_hook` 只在"外部命令分支且 `!keep`"时删钩子文件，`.ps1`（进程内分支）不再被删。**微偏离**：`.ps1` 判定大小写不敏感（官方 `EndsWith` 是 ordinal）。 |
+| B4 | **已修** | shortcuts 的 `arguments` 走 `expand_scoop_str_with_dirs`（复用共用展开器），target/icon 任一不存在即 warn + **不创建** `.lnk`。**超集**：共用展开器替换的 token 比官方 `shortcuts.ps1:17` 的三个多。 |
+| B6 | **已修** | 新增 `expand_scoop_str_with_dirs`（旧 `expand_scoop_str` 变"两值同传"薄包装，签名不变），notes 用 junction `$dir` + 真实版本目录 `$original_dir`；`runtime_dir` 收敛为一处（post_install / notes / metadata 共用）。 |
+| B7 | **已修** | `detect_format` 先 `to_ascii_lowercase()`（唯一真源，`extract.rs` 全委托它）⇒ `Foo.ZIP`/`Setup.7Z` 正常解压。 |
+| B8 | **已修** | 安装记录改用 `Manifest::effective_arch()`（由私有提为 `pub(crate)`，与字段选择同源），ARM64 回退后写 `64bit`/`32bit` 而非 `arm64`。 |
+| B5 | 不动 | 保持有意偏离（`X9`）。 |
+
+**顺手收敛 / 登记**：
+
+- `is_in_dir` 去重：两条 worktree 各自实现了一份（字符串前缀式 / `relative_to` 式），合并后收敛为
+  `internal::path::is_in_dir` 单入口，两个调用点（`env_add_path` 条目过滤、`installer.file` 守卫）共用。
+- `complete_config_change` 由 `env.rs` 里的 `impl Session` 收回**自由函数**并经 crate root 导出
+  （并行期间 `lib.rs` 被另一条分支占用，才临时挂成方法）。
+- **测试守卫（有意，已登记）**：`internal::env::set` 在 `cfg(test)` 下是 no-op。库单测（shim 生成、
+  安装管道）会经 `persist_shims_dir` / `env::add` 写**真实 HKCU PATH**，不挡就会往开发者机器塞
+  `hok_test_*` 条目；代价是注册表写入在单测里无覆盖 ⇒ 由上文的受控 e2e 覆盖（本轮已实测）。
+- 未做的小偏离：`friendly_path`（把家目录缩成 `~\`）未实现，`Adding …` 打印全路径；A8 的 `-Force`
+  逐条打印会出现在每次带 `env_add_path` 的安装里（官方亦然）。
+- B8 无专属单测：ARM64 分支依赖宿主架构，而 `Arch::set_default_architecture` 是进程级全局，
+  在并行测试里强设会污染其它读 `Arch::current()` 的用例；回退算法本体仍由 `internal::arch` 覆盖。
