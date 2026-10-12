@@ -73,7 +73,7 @@ pub async fn execute(args: Args, session: &Session) -> Result<()> {
                 // it was *before* this write.
                 let old_value = config::value(session, key)?.map(|value| render_value(&value));
                 config::set(session, key, value)?;
-                session.complete_config_change(key, value, old_value.as_deref())?;
+                libscoop::complete_config_change(session, key, value, old_value.as_deref())?;
                 output::info(hok_i18n::t!("cmd.config_set", key = key, value = value));
                 Ok(())
             }
@@ -100,7 +100,7 @@ pub async fn execute(args: Args, session: &Session) -> Result<()> {
             // against the value that was there before.
             let old_value = config::value(session, key.as_str())?.map(|value| render_value(&value));
             config::set(session, key.as_str(), "")?;
-            session.complete_config_change(key.as_str(), "", old_value.as_deref())?;
+            libscoop::complete_config_change(session, key.as_str(), "", old_value.as_deref())?;
             output::info(hok_i18n::t!("cmd.config_removed", key = key));
             Ok(())
         }

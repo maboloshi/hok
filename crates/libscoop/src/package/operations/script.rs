@@ -665,31 +665,6 @@ pub fn expand_scoop_str_with_dirs(
     s
 }
 
-/// Whether `check` equals `dir` or sits under it — Scoop's `is_in_dir`
-/// (lib/core.ps1:695-704).
-///
-/// Both sides are first made absolute (a relative path resolves against the
-/// CWD, upstream's `Get-AbsolutePath`) and have `.`/`..` removed; the
-/// comparison is then case-insensitive (Windows path semantics). A different
-/// drive has no relative form, so it counts as outside.
-fn is_in_dir(dir: &Path, check: &Path) -> bool {
-    let absolute = |p: &Path| match std::path::absolute(p) {
-        Ok(abs) => internal::path::normalize_path(abs),
-        Err(_) => internal::path::normalize_path(p),
-    };
-    let dir = absolute(dir);
-    let check = absolute(check);
-    match internal::path::relative_to(&dir, &check) {
-        Some(rel) => {
-            !rel.is_absolute()
-                && !rel
-                    .components()
-                    .any(|c| c == std::path::Component::ParentDir)
-        }
-        None => false,
-    }
-}
-
 /// Whether an `installer.file` / `uninstaller.file` names a PowerShell script.
 ///
 /// Upstream branches on `$progName.EndsWith('.ps1')` (lib/install.ps1:123) —
@@ -734,7 +709,7 @@ pub fn run_installer_file(
     // `..\..\evil.exe` would be executed, and a missing file surfaced only as
     // an opaque spawn error.
     let kind = title_case(stage);
-    if !is_in_dir(working_dir, &exe_path) {
+    if !internal::path::is_in_dir(working_dir, &exe_path) {
         return Err(Error::Custom(
             hok_i18n::t!(
                 "cmd.installer_file_outside_dir",
@@ -2302,42 +2277,6 @@ Write-Host 'ALIAS-OK'
                 root.to_string_lossy()
             )
         );
-    }
-
-    /// `is_in_dir` mirrors Scoop's `is_in_dir` (lib/core.ps1:695-704): equality
-    /// counts, containment is case-insensitive (Windows paths), and a `..`
-    /// escape or another drive is outside.
-    #[test]
-    fn test_is_in_dir() {
-        let dir = std::path::Path::new(r"C:\scoop\apps\pkg\1.0.0");
-        assert!(is_in_dir(dir, dir), "the directory itself is inside");
-        assert!(is_in_dir(dir, &dir.join("sub").join("a.exe")));
-        assert!(
-            is_in_dir(
-                std::path::Path::new(r"C:\scoop\apps\PKG\1.0.0"),
-                &dir.join("a.exe")
-            ),
-            "comparison must be case-insensitive"
-        );
-        assert!(!is_in_dir(
-            dir,
-            std::path::Path::new(r"C:\scoop\apps\pkg\2.0.0\a.exe")
-        ));
-        assert!(
-            !is_in_dir(dir, &dir.join("..").join("..").join("..").join("evil.exe")),
-            "a `..` escape must normalize out of the directory"
-        );
-        assert!(!is_in_dir(dir, std::path::Path::new(r"D:\elsewhere\a.exe")));
-        // A relative pair resolves against the CWD on both sides (upstream
-        // `Get-AbsolutePath`), so containment still holds.
-        assert!(is_in_dir(
-            std::path::Path::new("apps"),
-            std::path::Path::new(r"apps\pkg\a.exe")
-        ));
-        assert!(!is_in_dir(
-            std::path::Path::new("apps"),
-            std::path::Path::new(r"other\a.exe")
-        ));
     }
 
     /// A `.ps1` hook is the in-process branch upstream never deletes

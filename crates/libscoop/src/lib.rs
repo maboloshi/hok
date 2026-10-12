@@ -76,6 +76,9 @@ mod shortcut;
 #[cfg(test)]
 mod test_utils;
 
+// The side effects a `config set` has beyond the file write (upstream
+// `Complete-ConfigChange`: the isolated-PATH migration and `Set-ScoopDB`).
+pub use env::complete_config_change;
 pub use error::Error;
 pub use event::Event;
 pub use event::PackageStepKind;

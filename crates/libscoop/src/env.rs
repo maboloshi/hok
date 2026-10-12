@@ -237,8 +237,9 @@ pub fn ensure_install_dir_not_in_path(
         EnvScope::User
     };
 
-    let removed =
-        internal::env::remove_path_matching("PATH", scope, |p| is_in_dir(install_dir, p))?;
+    let removed = internal::env::remove_path_matching("PATH", scope, |p| {
+        internal::path::is_in_dir(install_dir, p)
+    })?;
     for p in &removed {
         session
             .output()
@@ -247,7 +248,9 @@ pub fn ensure_install_dir_not_in_path(
 
     if !session.is_global()
         && let Ok(sys_paths) = internal::env::get_path_like_env("PATH", EnvScope::Global)
-        && let Some(p) = sys_paths.iter().find(|p| is_in_dir(install_dir, p))
+        && let Some(p) = sys_paths
+            .iter()
+            .find(|p| internal::path::is_in_dir(install_dir, p))
     {
         session.output().warn(hok_i18n::t!(
             "cmd.installer_added_system_path",
@@ -287,30 +290,16 @@ fn isolated_env_var_name_of(value: Option<&str>) -> String {
     }
 }
 
-/// Whether `check` is `dir` itself or lives under it, mirroring upstream
-/// `is_in_dir` (`lib/core.ps1`): both sides are lexically normalized and
-/// compared case-insensitively, and a child must be separated by a directory
-/// separator (so `<dir>2` does not count as inside `<dir>`).
-fn is_in_dir(dir: &Path, check: &Path) -> bool {
-    let dir = internal::path::normalize_path(dir)
-        .to_string_lossy()
-        .to_lowercase();
-    let check = internal::path::normalize_path(check)
-        .to_string_lossy()
-        .to_lowercase();
-    check == dir || check.starts_with(&format!("{}\\", dir.trim_end_matches('\\')))
-}
-
 /// The PATH entries a manifest's `env_add_path` describes, exactly as upstream
 /// computes them (`lib/install.ps1:316`): empty entries are dropped, the rest
 /// are resolved against the install dir, and anything that lands outside that
-/// dir is rejected.
+/// dir is rejected ([`internal::path::is_in_dir`], upstream's `is_in_dir`).
 fn env_add_path_entries(entries: &[&str], dir: &Path) -> Vec<PathBuf> {
     entries
         .iter()
         .filter(|entry| !entry.is_empty())
         .map(|entry| internal::path::normalize_path(dir.join(entry)))
-        .filter(|entry| is_in_dir(dir, entry))
+        .filter(|entry| internal::path::is_in_dir(dir, entry))
         .collect()
 }
 
@@ -344,30 +333,26 @@ pub(crate) fn announce_path_additions(session: &Session, added: &[PathBuf]) {
 ///   needed. The user scope is always handled; the machine scope only with
 ///   administrator rights (upstream's `is_admin` guard).
 /// - `use_sqlite_cache = true`: build the SQLite cache now (`Set-ScoopDB`).
-///
-/// This is an inherent method rather than a free function on purpose: the
-/// only caller is the CLI, and `libscoop`'s facade (`lib.rs`) is owned by a
-/// parallel change, so a new `pub use` cannot be added here.
-impl Session {
-    pub fn complete_config_change(
-        &self,
-        key: &str,
-        value: &str,
-        old_value: Option<&str>,
-    ) -> Fallible<()> {
-        match key {
-            "use_isolated_path" => {
-                let current = isolated_env_var_name_of(old_value);
-                let new = isolated_env_var_name(&self.config());
-                complete_isolated_path_change(self, &current, &new)
-            }
-            "use_sqlite_cache" if value == "true" => {
-                self.output().info(hok_i18n::t!("cmd.sqlite_cache_init"));
-                let conn = crate::package::manifest_cache::open(self)?;
-                crate::package::manifest_cache::populate(&conn, self)
-            }
-            _ => Ok(()),
+pub fn complete_config_change(
+    session: &Session,
+    key: &str,
+    value: &str,
+    old_value: Option<&str>,
+) -> Fallible<()> {
+    match key {
+        "use_isolated_path" => {
+            let current = isolated_env_var_name_of(old_value);
+            let new = isolated_env_var_name(&session.config());
+            complete_isolated_path_change(session, &current, &new)
         }
+        // Upstream compares against `$true`, which PowerShell folds
+        // case-insensitively; the raw string reaches here.
+        "use_sqlite_cache" if value.eq_ignore_ascii_case("true") => {
+            session.output().info(hok_i18n::t!("cmd.sqlite_cache_init"));
+            let conn = crate::package::manifest_cache::open(session)?;
+            crate::package::manifest_cache::populate(&conn, session)
+        }
+        _ => Ok(()),
     }
 }
 
@@ -569,23 +554,6 @@ mod tests {
             vec![PathBuf::from(r"C:\scoop\apps\foo\current\bin")]
         );
         assert!(env_add_path_entries(&["..\\other"], dir).is_empty());
-    }
-
-    /// `is_in_dir` is the upstream `is_in_dir` boundary: the dir itself
-    /// counts, a child must be separated by a separator, and the comparison
-    /// ignores case.
-    #[test]
-    fn is_in_dir_matches_upstream_boundaries() {
-        let dir = Path::new(r"C:\scoop\apps\foo\current");
-        assert!(is_in_dir(dir, dir));
-        assert!(is_in_dir(dir, Path::new(r"c:\SCOOP\apps\foo\current\bin")));
-        assert!(is_in_dir(
-            dir,
-            Path::new(r"C:\scoop\apps\foo\current\bin\..")
-        ));
-        // Same prefix, different component.
-        assert!(!is_in_dir(dir, Path::new(r"C:\scoop\apps\foo\current2")));
-        assert!(!is_in_dir(dir, Path::new(r"C:\scoop\apps\foo")));
     }
 
     /// `use_isolated_path` maps to the environment variable upstream's

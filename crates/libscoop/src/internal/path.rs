@@ -183,6 +183,35 @@ fn same_component(a: Component, b: Component) -> bool {
     }
 }
 
+/// Whether `check` is `dir` itself or lives under it, mirroring upstream
+/// Scoop's `is_in_dir` (`lib/core.ps1:695-704`).
+///
+/// Both sides are first made absolute — a relative path resolves against the
+/// current directory, upstream's `Get-AbsolutePath` — and lexically
+/// normalized, so a `..` escape is folded out before the comparison. The
+/// comparison is case-insensitive (Windows path semantics), and a different
+/// drive has no relative form, so it counts as outside.
+///
+/// Used by the install-engine guards that must reject a manifest path
+/// escaping the app directory (`installer.file`, `env_add_path`).
+pub(crate) fn is_in_dir(dir: &Path, check: &Path) -> bool {
+    let absolute = |p: &Path| match std::path::absolute(p) {
+        Ok(abs) => normalize_path(abs),
+        Err(_) => normalize_path(p),
+    };
+    let dir = absolute(dir);
+    let check = absolute(check);
+    match relative_to(&dir, &check) {
+        Some(rel) => {
+            !rel.is_absolute()
+                && !rel
+                    .components()
+                    .any(|component| component == Component::ParentDir)
+        }
+        None => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,5 +248,39 @@ mod tests {
         let base = Path::new(r"shims");
         let target = Path::new(r"C:\scoop\apps\git\current\git.ps1");
         assert!(relative_to(base, target).is_none());
+    }
+
+    /// Upstream `is_in_dir`'s boundary: the directory itself counts, a child
+    /// must be separated by a separator, the comparison ignores case, a `..`
+    /// escape normalizes out, and another drive is outside.
+    #[test]
+    fn is_in_dir_matches_upstream_boundaries() {
+        let dir = Path::new(r"C:\scoop\apps\foo\current");
+        assert!(is_in_dir(dir, dir), "the directory itself is inside");
+        assert!(is_in_dir(dir, &dir.join("sub").join("a.exe")));
+        assert!(
+            is_in_dir(Path::new(r"C:\scoop\apps\FOO\current"), &dir.join("a.exe")),
+            "the comparison must be case-insensitive"
+        );
+        assert!(
+            is_in_dir(dir, &dir.join("bin").join("..").join("a.exe")),
+            "a `..` that stays inside is still inside"
+        );
+        assert!(
+            !is_in_dir(dir, &dir.join("..").join("..").join("other.exe")),
+            "a `..` escape must normalize out of the directory"
+        );
+        // Same prefix, different component.
+        assert!(!is_in_dir(dir, Path::new(r"C:\scoop\apps\foo\current2")));
+        assert!(!is_in_dir(dir, Path::new(r"C:\scoop\apps\foo")));
+        assert!(!is_in_dir(dir, Path::new(r"D:\elsewhere\a.exe")));
+
+        // A relative pair resolves against the CWD on both sides (upstream
+        // `Get-AbsolutePath`), so containment still holds.
+        assert!(is_in_dir(
+            Path::new("apps"),
+            Path::new(r"apps\pkg\a.exe")
+        ));
+        assert!(!is_in_dir(Path::new("apps"), Path::new(r"other\a.exe")));
     }
 }
