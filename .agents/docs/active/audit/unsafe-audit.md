@@ -27,9 +27,10 @@ no_std、no alloc、固定缓冲区的 Scoop shim 生成器，整个实现就是
 panic handler 调 hok_shim::write_stderr、entry point 调 hok_shim::entry()。
 - **分类**：必要 FFI → 随 crate 一并 #![allow(unsafe_code)]
 
-### crates/libscoop/src/internal/os.rs（15 处）— 必要 FFI（Win32 进程/提权）
-- 4 个 unsafe extern "system" 块（kernel32 进程枚举、shell32 IsUserAnAdmin、ShellExecuteExW、ShellExecuteW）
+### crates/libscoop/src/internal/os.rs（16 处）— 必要 FFI（Win32 进程/提权/环境广播）
+- 5 个 unsafe extern "system" 块（kernel32 进程枚举、shell32 IsUserAnAdmin、ShellExecuteExW、ShellExecuteW、user32 SendMessageTimeoutW）
 - CreateToolhelp32Snapshot / Process32FirstW / OpenProcess / QueryFullProcessImageNameW / CloseHandle 等进程扫描
+- SendMessageTimeoutW（user32）：`publish_env_change()` 给 `internal::env::set` 在写入后广播 `WM_SETTINGCHANGE`/`Environment`（对齐官方 `Publish-EnvVar`，`lib/system.ps1:5-28`）
 - **分类**：必要 FFI → **模块级 #![allow(unsafe_code)]**
 
 ### crates/libscoop/src/permission.rs（3 处）— 必要 FFI（Windows ACL）

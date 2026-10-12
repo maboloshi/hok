@@ -33,7 +33,7 @@ use std::fs::DirEntry;
 use std::path::{Path, PathBuf};
 use tracing::debug;
 
-use crate::{Event, Session, error::Fallible, internal, package::Package};
+use crate::{Event, Session, error::Fallible, internal, internal::env::EnvScope, package::Package};
 
 include!(concat!(env!("OUT_DIR"), "/embedded_shim.rs"));
 
@@ -355,13 +355,17 @@ pub fn add(session: &Session, package: &Package) -> Fallible<()> {
 
         for def in bins.into_iter().filter(|d| !d.is_empty()) {
             let shim = Shim::new(def);
-            // Absolute target path (upstream passes the `Convert-Path`
-            // result around; every generated shim embeds it).
-            let target_abs = apps_dir
-                .join(pkg_name)
-                .join(version_dir)
-                .join(shim.real_name);
-            let target_abs = target_abs.to_string_lossy();
+            // Resolve the shim target the way upstream `create_shims` does
+            // (`lib/install.ps1:182-189`) instead of blindly pointing at
+            // `<app dir>\<bin[0]>`: a manifest whose `bin` names a file that
+            // is not in the app dir (or nowhere) must abort, not leave a
+            // silently broken shim behind.
+            let target_abs = resolve_shim_target(&shim, &apps_dir, pkg_name, version_dir)?;
+
+            // Upstream `shim()` puts the shims dir on the persistent PATH
+            // before writing the files (`lib/core.ps1:951-952`); the first
+            // shim of a package does the write, later ones see it present.
+            persist_shims_dir(session, &shims_dir)?;
 
             write_shim(session, &shim, &target_abs, &shims_dir, pkg_name)?;
         }
@@ -371,6 +375,59 @@ pub fn add(session: &Session, package: &Package) -> Fallible<()> {
         }
     }
 
+    Ok(())
+}
+
+/// Resolve a `bin` entry to the absolute target a shim should launch,
+/// mirroring upstream `create_shims` (`lib/install.ps1:182-189`):
+/// `$dir\$target` (a file), then the entry as given (relative to the current
+/// directory), then the command found on `PATH` (`Get-Command`). Every
+/// candidate fails upstream with `abort "Can't shim '<target>': File doesn't
+/// exist."`; hok reports the same failure through
+/// [`Error::ShimTargetMissing`](crate::Error::ShimTargetMissing).
+fn resolve_shim_target(
+    shim: &Shim<'_>,
+    apps_dir: &Path,
+    pkg_name: &str,
+    version_dir: &str,
+) -> Fallible<String> {
+    let real = Path::new(shim.real_name);
+    let in_app = apps_dir.join(pkg_name).join(version_dir).join(real);
+
+    let resolved = if in_app.is_file() {
+        in_app
+    } else if real.is_file() {
+        // Upstream's `Test-Path $target`: relative to the process's current
+        // directory.
+        real.to_path_buf()
+    } else if let Some(found) = resolve_in_path(shim.real_name) {
+        found
+    } else {
+        return Err(crate::Error::ShimTargetMissing(shim.real_name.to_owned()));
+    };
+
+    // Every generated shim embeds an absolute target (upstream passes the
+    // `Convert-Path` result around), so `..` segments from the manifest are
+    // folded away here.
+    let absolute = std::path::absolute(&resolved).unwrap_or(resolved);
+    Ok(absolute.to_string_lossy().into_owned())
+}
+
+/// Put the shims directory on the persistent `PATH`, mirroring upstream
+/// `shim()`'s `Add-Path $abs_shimdir -Global:$global` (`lib/core.ps1:951-952`).
+///
+/// The entry is only written (and reported) when it is not already there —
+/// upstream's `Add-Path` does the same, so a package with several shims
+/// reports the addition once.
+fn persist_shims_dir(session: &Session, shims_dir: &Path) -> Fallible<()> {
+    let scope = if session.is_global() {
+        EnvScope::Global
+    } else {
+        EnvScope::User
+    };
+    let entries = [shims_dir.to_path_buf()];
+    let added = internal::env::add_path("PATH", &entries, scope, false)?;
+    crate::env::announce_path_additions(session, &added);
     Ok(())
 }
 
@@ -644,6 +701,10 @@ pub fn add_custom(session: &Session, name: &str, target: &str, args: &[String]) 
     let mut def = vec![target_abs.as_str(), name];
     def.extend(args.iter().map(String::as_str));
     let shim = Shim::new(def);
+
+    // Upstream's `scoop shim add` goes through the same `shim()` helper, so
+    // the shims dir reaches the persistent PATH here too.
+    persist_shims_dir(session, &shims_dir)?;
 
     // Same generation as the package path: executable targets get the
     // native embedded shim, everything else the script-based shim files —
@@ -1012,6 +1073,30 @@ mod tests {
         }));
     }
 
+    /// [`add`] with the manifest's `bin` targets materialized on disk first:
+    /// [`resolve_shim_target`] mirrors upstream `create_shims`' existence
+    /// check, so a test that only cares about the generated shim files must
+    /// create the files the shims point at.
+    fn add_with_targets(root: &Path, session: &Session, pkg: &Package) -> Fallible<()> {
+        let version = pkg.effective_version();
+        let dir_name = session.current_dir_name(&version);
+        if let Some(bins) = pkg.manifest().bin() {
+            for def in bins.into_iter().filter(|def| !def.is_empty()) {
+                let shim = Shim::new(def);
+                let path = root
+                    .join("apps")
+                    .join(pkg.name())
+                    .join(dir_name)
+                    .join(shim.real_name);
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent).unwrap();
+                }
+                std::fs::write(&path, "x").unwrap();
+            }
+        }
+        add(session, pkg)
+    }
+
     fn conflict_count(rx: &mut tokio::sync::mpsc::Receiver<Event>) -> usize {
         let mut count = 0;
         while let Ok(e) = rx.try_recv() {
@@ -1187,7 +1272,7 @@ mod tests {
         let session = test_utils::test_session(&root);
         let pkg = make_package("foo", r#"[["main.exe", "foo"]]"#);
 
-        add(&session, &pkg).unwrap();
+        add_with_targets(&root, &session, &pkg).unwrap();
 
         let shims = root.join("shims");
         assert!(shims.join("foo.exe").exists(), "stub missing");
@@ -1233,11 +1318,14 @@ mod tests {
             "console target must get the console shim"
         );
 
-        // Missing target (unreadable) → console fallback (conservative:
-        // interactive children keep working at the cost of a flash when
-        // double-clicked).
+        // Unreadable target (exists, but not a PE) → console fallback
+        // (conservative: interactive children keep working at the cost of a
+        // flash when double-clicked).
         let root = test_utils::tmpdir("shim_variant_missing");
         let session = test_utils::test_session(&root);
+        let unreadable = root.join("apps/foo/current/main.exe");
+        std::fs::create_dir_all(unreadable.parent().unwrap()).unwrap();
+        std::fs::write(&unreadable, "not a PE").unwrap();
         add(&session, &make_package("foo", r#"[["main.exe", "foo"]]"#)).unwrap();
         let stub = std::fs::read(root.join("shims/foo.exe")).unwrap();
         assert_eq!(
@@ -1254,14 +1342,20 @@ mod tests {
         let root = test_utils::tmpdir("shim_args_line");
         let session = test_utils::test_session(&root);
 
-        add(&session, &make_package("foo", r#"[["main.exe", "foo"]]"#)).unwrap();
+        add_with_targets(
+            &root,
+            &session,
+            &make_package("foo", r#"[["main.exe", "foo"]]"#),
+        )
+        .unwrap();
         let meta = std::fs::read_to_string(root.join("shims/foo.shim")).unwrap();
         assert!(
             !meta.lines().any(|l| l.starts_with("args")),
             "no args line expected: {meta}"
         );
 
-        add(
+        add_with_targets(
+            &root,
             &session,
             &make_package("bar", r#"[["main.exe", "bar", "--version"]]"#),
         )
@@ -1283,7 +1377,7 @@ mod tests {
         let session = test_utils::test_session(&root);
         let pkg = make_package("foo", r#"[["tool.ps1", "tool"]]"#);
 
-        add(&session, &pkg).unwrap();
+        add_with_targets(&root, &session, &pkg).unwrap();
 
         let shims = root.join("shims");
         let target = format!("{}\\apps\\foo\\current\\tool.ps1", root.to_string_lossy());
@@ -1340,8 +1434,8 @@ mod tests {
         let mut rx = session.event_bus().receiver().unwrap();
         let pkg = make_package("foo", r#"[["main.exe", "foo"]]"#);
 
-        add(&session, &pkg).unwrap();
-        add(&session, &pkg).unwrap(); // update: same package
+        add_with_targets(&root, &session, &pkg).unwrap();
+        add_with_targets(&root, &session, &pkg).unwrap(); // update: same package
 
         let shims = root.join("shims");
         assert!(shims.join("foo.shim").exists());
@@ -1355,8 +1449,18 @@ mod tests {
         let root = test_utils::tmpdir("shim_add_conflict");
         let session = test_utils::test_session(&root);
         let mut rx = session.event_bus().receiver().unwrap();
-        add(&session, &make_package("git", r#"[["git.exe", "git"]]"#)).unwrap();
-        add(&session, &make_package("bgit", r#"[["bgit.exe", "git"]]"#)).unwrap();
+        add_with_targets(
+            &root,
+            &session,
+            &make_package("git", r#"[["git.exe", "git"]]"#),
+        )
+        .unwrap();
+        add_with_targets(
+            &root,
+            &session,
+            &make_package("bgit", r#"[["bgit.exe", "git"]]"#),
+        )
+        .unwrap();
 
         let shims = root.join("shims");
         // old shim preserved under the *old* owner suffix (upstream $shim.$shim_app)
@@ -1380,7 +1484,12 @@ mod tests {
         std::fs::create_dir_all(&shims).unwrap();
         std::fs::write(shims.join("foo.shim"), "not a scoop shim at all").unwrap();
 
-        add(&session, &make_package("foo", r#"[["main.exe", "foo"]]"#)).unwrap();
+        add_with_targets(
+            &root,
+            &session,
+            &make_package("foo", r#"[["main.exe", "foo"]]"#),
+        )
+        .unwrap();
 
         let meta = std::fs::read_to_string(shims.join("foo.shim")).unwrap();
         assert!(
@@ -1397,12 +1506,14 @@ mod tests {
         let root = test_utils::tmpdir("shim_add_ps_conflict");
         let session = test_utils::test_session(&root);
         let mut rx = session.event_bus().receiver().unwrap();
-        add(
+        add_with_targets(
+            &root,
             &session,
             &make_package("alpha", r#"[["tool.ps1", "tool"]]"#),
         )
         .unwrap();
-        add(
+        add_with_targets(
+            &root,
             &session,
             &make_package("beta", r#"[["tool2.ps1", "tool"]]"#),
         )
@@ -1436,7 +1547,7 @@ mod tests {
         let session = crate::Session::new_with(&config_path).unwrap();
         let pkg = make_package("foo", r#"[["main.exe", "foo"]]"#);
 
-        add(&session, &pkg).unwrap();
+        add_with_targets(&root, &session, &pkg).unwrap();
 
         let shims = root.join("shims");
         let meta = std::fs::read_to_string(shims.join("foo.shim")).unwrap();
@@ -1459,8 +1570,8 @@ mod tests {
         let session = test_utils::test_session(&root);
         let pkg_x = make_package("git", r#"[["git.exe", "git"]]"#);
         let pkg_y = make_package("bgit", r#"[["bgit.exe", "git"]]"#);
-        add(&session, &pkg_x).unwrap();
-        add(&session, &pkg_y).unwrap();
+        add_with_targets(&root, &session, &pkg_x).unwrap();
+        add_with_targets(&root, &session, &pkg_y).unwrap();
 
         // removing the overwriter (bgit) must restore git's shim
         mark_installed(&pkg_y);
@@ -1482,8 +1593,8 @@ mod tests {
         let session = test_utils::test_session(&root);
         let pkg_x = make_package("git", r#"[["git.exe", "git"]]"#);
         let pkg_y = make_package("bgit", r#"[["bgit.exe", "git"]]"#);
-        add(&session, &pkg_x).unwrap();
-        add(&session, &pkg_y).unwrap();
+        add_with_targets(&root, &session, &pkg_x).unwrap();
+        add_with_targets(&root, &session, &pkg_y).unwrap();
 
         // removing the overwritten package (git) must only drop its backup
         mark_installed(&pkg_x);
@@ -1517,7 +1628,7 @@ mod tests {
             let session = test_utils::test_session(&root);
             let pkg = make_package("foo", bin_json);
 
-            add(&session, &pkg).unwrap();
+            add_with_targets(&root, &session, &pkg).unwrap();
             let shims = root.join("shims");
             assert!(
                 shims.join(format!("{expect}.exe")).exists(),
@@ -1539,6 +1650,43 @@ mod tests {
                 "remove must delete the orphaned {expect}.exe stub for {bin_json}"
             );
         }
+    }
+
+    /// Target resolution mirrors upstream `create_shims`: the app dir wins,
+    /// the entry as given is tried next, and a name that resolves nowhere
+    /// aborts instead of producing a shim that silently does nothing.
+    #[test]
+    fn resolve_shim_target_matches_upstream_create_shims() {
+        let root = test_utils::tmpdir("shim_resolve_target");
+        let apps = root.join("apps");
+        let current = apps.join("pkg").join("current");
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::write(current.join("tool.exe"), "x").unwrap();
+
+        // 1. `$dir\$target`
+        let shim = Shim::new(vec!["tool.exe"]);
+        assert_eq!(
+            Path::new(&resolve_shim_target(&shim, &apps, "pkg", "current").unwrap()),
+            current.join("tool.exe")
+        );
+
+        // 1b. `..` segments in the entry are folded away (upstream's
+        // `Convert-Path`), so the stored target stays canonical.
+        std::fs::create_dir_all(current.join("bin")).unwrap();
+        let shim = Shim::new(vec!["bin\\..\\tool.exe"]);
+        assert_eq!(
+            Path::new(&resolve_shim_target(&shim, &apps, "pkg", "current").unwrap()),
+            current.join("tool.exe")
+        );
+
+        // 3. nothing found → the missing-target error (upstream's `abort`).
+        let shim = Shim::new(vec!["hok-no-such-shim-target-9b2.exe"]);
+        assert!(matches!(
+            resolve_shim_target(&shim, &apps, "pkg", "current"),
+            Err(crate::Error::ShimTargetMissing(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     // ── add_custom / remove_by_name (hok shim add / rm) ───────────────────────
