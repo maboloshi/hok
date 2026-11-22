@@ -1,7 +1,7 @@
 # hok 待办总表
 
 Status: active
-Updated: 2026-10-12
+Updated: 2026-11-22
 维护者：用户（拍板）/ 各会话（回填）
 
 > **这是什么**：散在审计、专题计划与代码里的**未完成项**索引。已完成项不在本表——见 `devlog/` 与 `reports/`。
@@ -29,6 +29,7 @@ Updated: 2026-10-12
 | **CA1** | `--dry-run`（uninstall → cleanup → install） | 下一批 | 验收 = 零副作用 | [`cli-additions-plan.md`](cli-additions-plan.md) |
 | **C1** | 官方独有 config 键的**剩余**真缺口 1 个：`show_manifest`（`use_external_7zip` 已于 2026-10-11 判为有意偏离，见 §5；`autostash_on_conflict` 已于 2026-10-09 落地） | 以后 | 单独立案：`show_manifest` 属安装前交互（新增交互面）。入口仍是 `ConfigInner` 加字段 + `set()` match + `list_all` | [`scoop-gap-status.md`](../audit/scoop-gap-status.md) |
 | **MS1** | 安装态解析的**决策后果**仍静默（回落路径本身已于 2026-10-11 在 `cleanup` 可见化）：`load_install_state` 把坏清单当"未安装"、`maybe_fill_upgradable` 当"不可升级" | 以后 | 需要给共享解析器加失败通道并贯穿 `Session`，调用点跨 7+ 模块（health/info/list/session/manifest_source/sync_remove/query）⇒ 单独一条工作流；判据与已覆盖部分见 [`2026-10-11-manifest-parse-visibility.md`](../../devlog/2026-10-11-manifest-parse-visibility.md) | H3 会话记录（2026-10-11） |
+| **UP1** | 上游 hok 变更扫描（每季度 + 上游每次 release） | 下一批 | 触发：`git fetch --no-tags https://github.com/chawyehsu/hok.git main`，对比 `24421ea..FETCH_HEAD` 与 `git diff --stat`；只移植"确有价值的修复"，先过 `investigate-first` 报告再动手；已覆盖项与偏离理由见来源 | [`upstream-hok-resume-2026-10.md`](../../research/upstream-hok-resume-2026-10.md) |
 
 ## 3. 进行中
 

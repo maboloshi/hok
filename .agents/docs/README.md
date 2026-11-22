@@ -47,6 +47,7 @@
 | [`manifest-history-index.md`](research/manifest-history-index.md) | 「git 库 → 索引库」清单历史索引调研草稿（存什么/放哪里/怎么建/能否并行，成本实测） |
 | [`manifest-scan-output-2026-10.md`](research/manifest-scan-output-2026-10.md) | 桶扫描类命令（checkver + 4 兄弟）输出盘点与差距基线；方向见 `output-system-design.md` §十一 |
 | [`hyperscoop-feature-survey-2026-10.md`](research/hyperscoop-feature-survey-2026-10.md) | 姊妹项目 `hp` 的功能盘点：值得参考项（dry-run / status --json / size / checkup 补检 / 跨进程锁）、需单独立案项与反例（service / merge / README 夸大）；命令面差异的四种性质与「只借纯新增命令」口径；**依赖面实测（`depends` 仅 3%、深度 1）⇒ brew 型 `uses`/`autoremove`/`leaves` 降级或排除**；**本会话不立项** |
+| [`upstream-hok-resume-2026-10.md`](research/upstream-hok-resume-2026-10.md) | 上游 `chawyehsu/hok` 2026-10 恢复活动（17 提交、未发版）的逐条影响评估：已覆盖项、已移植的两个微移植（`remove_symlink` 容错、rustflags 收敛）、未采纳项与复跑口径 |
 
 ## 历史与冻结
 
