@@ -6,10 +6,11 @@
 > **维护**：一条日志 = 一个文件 `YYYY-MM-DD-<english-slug>.md`；首行 `# <主题>`，第 3 行 `> <日期> ｜ 提交 … ｜ 分支 …`。
 > 本索引由 `node .agents/scripts/devlog-index.mjs` 生成，**禁手改**（规则见 [[docs/AGENTS.md]] R7）。
 
-## 索引（89 条，自动生成）
+## 索引（90 条，自动生成）
 
 | 日期 | 主题 | 提交 | 文件 |
 |---|---|---|---|
+| 2026-11-22 | 上游 hok 恢复活动：评估、两个微移植与文档事实更正 | `db1c763` `be0d8ed` `5ebbb85` `24e550c` | [`2026-11-22-upstream-resume-review.md`](2026-11-22-upstream-resume-review.md) |
 | 2026-10-12 | 横切层 + 安装/卸载引擎 A/B 批次落地（16 条） | `595bd57` `dba74f2` `a736399` | [`2026-10-12-crosscut-and-install-engine-batch.md`](2026-10-12-crosscut-and-install-engine-batch.md) |
 | 2026-10-12 | 补登 24 条未登记的 Scoop 偏差 | `7e9a926` | [`2026-10-12-unregistered-scoop-deviations.md`](2026-10-12-unregistered-scoop-deviations.md) |
 | 2026-10-12 | `bucket known` 与 `list -k` 统一渲染、`update` 的逐包清单收窄为官方条件 | `3e10621` `5bd1f41` | [`2026-10-12-bucket-known-and-update-output.md`](2026-10-12-bucket-known-and-update-output.md) |
