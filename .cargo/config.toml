@@ -11,21 +11,20 @@
 #   - "linker = rust-lld.exe": requires Rust 1.84+.
 #   - "CC = clang-cl": requires LLVM in PATH.
 #
-# These settings are only active for x86_64-pc-windows-msvc builds.
-# Other targets (i686, aarch64) use stock settings + static CRT.
+# These settings are active for x86_64-pc-windows-msvc builds. The static CRT
+# flag is target-generic (any MSVC triple), so adding a target needs no edit.
 
 [target.x86_64-pc-windows-msvc]
 linker = "rust-lld.exe"
 rustflags = [
-    "-C", "target-feature=+crt-static",
     "-Clink-arg=/OPT:REF",
     "-Clink-arg=/OPT:ICF",
 ]
 
-[target.i686-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
-
-[target.aarch64-pc-windows-msvc]
+# On Windows MSVC, statically link the C runtime so that the resulting EXE does
+# not depend on the vcruntime DLL. Same shape upstream hok settled on (46c1f95):
+# one cfg table instead of one entry per triple.
+[target.'cfg(all(target_env = "msvc", target_os = "windows"))']
 rustflags = ["-C", "target-feature=+crt-static"]
 
 [env]
