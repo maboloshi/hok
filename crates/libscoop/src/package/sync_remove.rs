@@ -890,7 +890,7 @@ fn resolve_reset_target(
     // `scoop-manifest.json`, else the legacy `manifest.json`).
     let not_installed = || Error::Custom(format!("'{}' ({}) isn't installed", name, version));
     let manifest_path =
-        install_state::installed_manifest_path(&version_dir).ok_or_else(&not_installed)?;
+        install_state::installed_manifest_path(&version_dir).ok_or_else(not_installed)?;
     let manifest = parse_file(manifest_path).map_err(|_| not_installed())?;
 
     // The install record is optional; bucket defaults to the isolated bucket.
