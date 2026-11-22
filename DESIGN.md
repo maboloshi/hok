@@ -14,9 +14,12 @@ It does **not** restate:
 ## 1. Fork and upstream
 
 Hok is a CLI implementation of [Scoop](https://scoop.sh/) in Rust, forked from
-[chawyehsu/hok](https://github.com/chawyehsu/hok) after upstream paused. This fork continues
-independently: feature parity work against official Scoop 0.6.0, an async runtime, full localization and
-an engineering clean-up. It is **not** intended to merge upstream.
+[chawyehsu/hok](https://github.com/chawyehsu/hok) when upstream paused in December 2024. Upstream
+resumed in October 2026, but by then this fork had rewritten its library, install engine and CLI
+(800+ commits since the fork point), so it continues independently: feature parity work against
+official Scoop 0.6.0, an async runtime, full localization and an engineering clean-up. It is **not**
+intended to merge upstream; upstream changes are reviewed and, where they carry a real fix, ported by
+hand — the tracking item lives in `.agents/docs/active/plan/pending-tasks.md`.
 
 Two practical consequences:
 

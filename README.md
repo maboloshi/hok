@@ -10,8 +10,11 @@
 **[简体中文](./README-zh.md)**
 
 > **Fork Notice**: This is a community-maintained fork of [chawyehsu/hok](https://github.com/chawyehsu/hok).
-> The original author has paused development, so this fork continues independently with
-> new features, optimizations, and fixes. Not intended to merge upstream.
+> Upstream was paused for almost two years (last release `v0.1.0-beta.7`, 2024-12) and resumed in
+> October 2026. This fork had already diverged by then — its library, install engine and CLI were
+> rewritten over 800+ commits — so it continues independently with new features, optimizations, and
+> fixes. **Not intended to merge upstream**: upstream changes are reviewed and, where they carry a
+> real fix, ported by hand. Feature parity is tracked against official Scoop 0.6.0.
 
 > Note: the `CICD` workflow is currently **disabled on this fork** (the release is built
 > by `release.yml`), so the status badge above is expected to show no runs.

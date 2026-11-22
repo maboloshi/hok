@@ -38,7 +38,8 @@ Rust Windows package manager, edition 2024, Rust 1.91.0.
 ## 2. hok/ — hok CLI (current working directory)
 
 Rust Scoop reimplementation, **edition 2024** (version source of truth: `Cargo.toml`); community-maintained fork of
-[chawyehsu/hok](https://github.com/chawyehsu/hok) (upstream paused). Deep dive in `ARCHITECTURE.md`;
+[chawyehsu/hok](https://github.com/chawyehsu/hok) (upstream paused 2024-12, resumed 2026-10; this
+fork does not merge upstream). Deep dive in `ARCHITECTURE.md`;
 design rationale in `DESIGN.md`; user guide in `README.md`; this section highlights only what those don't cover.
 
 **Entry:** `src/bin/hok.rs` (binary), `src/lib.rs` (library).

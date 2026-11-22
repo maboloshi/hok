@@ -12,7 +12,7 @@
 
 ## 1. 分支与上游
 
-Hok 是 [Scoop](https://scoop.sh/) 的 Rust CLI 实现，fork 自 [chawyehsu/hok](https://github.com/chawyehsu/hok)（原作者已暂停开发）。本分支独立演进：对齐官方 Scoop 0.6.0 的功能补齐、异步运行时、全量本地化，以及一轮工程清理。**不打算合并回上游。**
+Hok 是 [Scoop](https://scoop.sh/) 的 Rust CLI 实现，2024-12 上游停更时 fork 自 [chawyehsu/hok](https://github.com/chawyehsu/hok)。上游已于 2026-10 恢复活动，但本分支在那之前已重写库、安装引擎与 CLI（fork 点之后 800+ 提交），因此继续独立演进：对齐官方 Scoop 0.6.0 的功能补齐、异步运行时、全量本地化，以及一轮工程清理。**不打算合并回上游**：上游改动逐条评估，确有价值的修复手工移植（跟踪项见 `.agents/docs/active/plan/pending-tasks.md`）。
 
 由此带来两个实际后果：
 
