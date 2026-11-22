@@ -96,9 +96,19 @@ where
 }
 
 /// Remove a symlink at `lnk`.
+///
+/// A missing `lnk` is not an error: the desired end state — no link at that
+/// path — already holds, and callers remove links that an earlier step may
+/// have taken (a repeated install, an uninstall after a failed link step).
+/// `unlink_current` used to special-case `NotFound` at the call site; the
+/// tolerance lives here now so every caller gets it (upstream hok `0b49150`).
 pub fn remove_symlink<P: AsRef<Path>>(lnk: P) -> io::Result<()> {
     let lnk = lnk.as_ref();
-    let metadata = lnk.symlink_metadata()?;
+    let metadata = match lnk.symlink_metadata() {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
     let mut permissions = metadata.permissions();
 
     // Remove possible readonly flag on the symlink added by `attrib +R` command
@@ -230,6 +240,15 @@ mod tests {
     fn symlink_dir_rejects_path_without_parent() {
         let err = symlink_dir(".", std::path::PathBuf::new()).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    /// A missing link is the state the caller asked for — uninstall and
+    /// re-link paths remove links a previous step may already have taken.
+    /// [`remove_symlink`] must report success rather than `NotFound`.
+    #[test]
+    fn remove_symlink_accepts_a_missing_path() {
+        let dir = crate::test_utils::tmpdir("fs_remove_symlink_missing");
+        remove_symlink(dir.join("absent")).unwrap();
     }
 
     /// A real non-empty directory at the link path cannot be replaced by a

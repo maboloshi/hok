@@ -33,18 +33,15 @@ pub fn link_current(pkg_dir: &Path, target_dir: &Path, no_junction: bool) -> Fal
 /// Remove the `current` symlink of `pkg_dir`, if present.
 ///
 /// Missing `current` is not an error (mirrors Scoop's `unlink_current`,
-/// which guards with `Test-Path` — e.g. when `NO_JUNCTION` is set). Under
-/// `no_junction` there is nothing to remove.
+/// which guards with `Test-Path` — e.g. when `NO_JUNCTION` is set); the
+/// tolerance lives in [`internal::fs::remove_symlink`] so every caller gets
+/// it. Under `no_junction` there is nothing to remove.
 pub fn unlink_current(pkg_dir: &Path, no_junction: bool) -> Fallible<()> {
     if no_junction {
         return Ok(());
     }
-    let current_lnk = pkg_dir.join("current");
-    match internal::fs::remove_symlink(&current_lnk) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e.into()),
-    }
+    internal::fs::remove_symlink(pkg_dir.join("current"))?;
+    Ok(())
 }
 
 #[cfg(test)]
