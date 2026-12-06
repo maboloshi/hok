@@ -2,6 +2,11 @@
 
 A zero-dependency Windows executable that reads Scoop `.shim` metadata files and launches the target program.
 
+It implements the [Scoop Shim File Format](https://github.com/ScoopInstaller/Shim) with
+the semantics of the shim bundled by Scoop's `develop` branch
+(`supporting/shims/<arch>/shim.exe`, 0.6.1), so a `.shim` written by either
+package manager behaves the same.
+
 hok ships **two variants** of this binary, differing only by PE subsystem and
 selected from the target program's own subsystem — see [Shim Variants](#shim-variants).
 
@@ -30,52 +35,74 @@ hok picks the variant at shim-creation time by reading the target's PE
 default to the console variant — conservative, since a console flash on
 double-click is a lesser evil than breaking interactive console programs.
 
+Scoop's develop shim takes the other route: one template per architecture plus
+a `Set-PESubsystem` rewrite of the copied binary. The end state is the same;
+hok's approach installs an already-correct binary (no PE mutation step).
+
 ## Shim File Format
 
-`.shim` files are plain text (UTF-8, CRLF or LF), one field per line with ` = ` separator. Lines starting with `#`, `;`, or `//`, as well as blank lines, are ignored as comments.
+`.shim` files are plain text (UTF-8, CRLF or LF), one field per line. `key =
+value` and `key=value` are both accepted. Lines starting with `#`, `;`, or
+`//`, as well as blank lines, are ignored as comments.
 
 ### Syntax
 
 ```text
 path = <path to executable>
-args = <arguments>
+args = <arguments>          # repeatable; the lines accumulate
 cwd = <working directory>
 elevate = true|false|1|0|yes|no
 NAME = <environment variable override>
+env:NAME = <default value>  # only set when the variable is absent
+env?:NAME = <default value> # same runtime behaviour; body-provided default
+env!:NAME = <forced value>  # always overrides the parent environment
 ```
 
 ### Fields
 
 | Field | Required | Aliases | Description |
 |-------|----------|---------|-------------|
-| `path` | ✅ | | Target executable path. Supports `~\\..\\` relative to shim dir, or absolute |
-| `args` | | | Arguments passed to the target |
+| `path` | ✅ | | Target executable path. Supports `~\..\` (hok extension, resolved against the shim dir) or absolute/relative paths |
+| `args` | | | Arguments passed to the target. Each `args` line is command-line text; repeated lines accumulate in order |
 | `cwd` | | `workdir` | Working directory for the target process |
 | `elevate` | | `runas` | Request UAC elevation. Valid values: `true`, `1`, `yes` |
-| Any other name | | | Environment variable set for the child process (key is case-insensitive) |
+| `env:NAME` / `env?:NAME` | | | Environment default — set only when the parent environment does not define `NAME` |
+| `env!:NAME` | | | Environment override — always set, even when the parent defines `NAME` |
+| Any other name | | | Same as `env:NAME` (a default, not a forced override) |
 
 ### Value Quoting
 
-Values may be wrapped in double quotes (e.g. `path = "C:\Program Files\app.exe"`) or left unquoted.
+`path`, `cwd`, and environment values may be wrapped in double quotes (e.g.
+`path = "C:\Program Files\app.exe"`); one surrounding pair is stripped. In
+`args`, quotes are command-line syntax and are passed through as such — `args =
+"a b"` is one argument, `args = ""` is one empty argument.
 
 ### Variable Expansion
 
-- **`%ENV%`** — Expands environment variables in `path`, `args`, `cwd`, and environment override values. Unknown variables (e.g. `%NONEXISTENT_VAR%`) are preserved as-is via `ExpandEnvironmentStringsW`.
-- **`%~dp0`** — Expands to the **directory containing the target executable** with a trailing backslash. Applies to `args` and `cwd` only (not `path`).
+- **`%ENV%`** — Expands environment variables in `path`, `cwd`, and environment
+  values via `ExpandEnvironmentStringsW`. Unknown variables (e.g.
+  `%NONEXISTENT_VAR%`) are preserved as-is. **`args` is never expanded**: it is
+  command-line text, and pre-expanding it would substitute the parent's value
+  even when the same `.shim` overrides that variable.
+- **`%~dp0`** — Expands to the **target executable's directory** with a trailing
+  backslash in `args`, `cwd`, and environment values; in `path` it expands to
+  the **shim's directory**. All occurrences are replaced.
 
 ### Argument Passing
 
 User-provided runtime arguments are appended after those defined in `args`. For example, with `args = --verbose` in `.shim` and running `app.exe --output file`, the target receives `--verbose --output file`.
 
-The user's arguments are forwarded verbatim and at their full length — the
-command line is sized to the data, not to a fixed buffer. The only limit is
-Windows' own `CreateProcessW` ceiling of 32767 UTF-16 units (terminating NUL
-included); a longer command line is truncated there and reported on stderr
-instead of failing silently.
+There is **no fixed cap** on `.shim` field values or on the file itself: strings
+and the file are sized to the data. The only limit is Windows' own
+`CreateProcessW` ceiling of 32767 UTF-16 units (terminating NUL included); a
+longer command line is truncated there and reported on stderr instead of
+failing silently.
 
 ### Environment Variables
 
-Any line whose key is not `path`, `args`, `cwd`, `workdir`, `elevate`, or `runas` is treated as an environment variable override for the child process. Keys are case-insensitive (handled via `SetEnvironmentVariableW`).
+Any line whose key is not `path`, `args`, `cwd`, `workdir`, `elevate`, or
+`runas` is an environment entry. `env!:` forces the value; a bare key, `env:`,
+and `env?:` only set it when absent, matching Scoop's develop shim.
 
 ### Comments
 
@@ -100,35 +127,39 @@ The shim waits for the child process to finish and forwards its exit code. If th
 - **Elevation** — Auto-relaunch via ``ShellExecuteExW`` ``runas`` when UAC is required; waits for the child and forwards its exit code
 - **Job object** — `KILL_ON_JOB_CLOSE` ensures child process is cleaned up
 - **Ctrl+C forwarding** — Ignores Ctrl+C in the shim so the child receives it
-- **`.shim` parsing** — Parses `path`, `args`, `cwd`, `elevate`, and environment variable overrides
-- **`~\\..\\` resolution** — Resolves relative paths against the shim's location
-- **Full-length argument forwarding** — the command line is sized to the
-  arguments (stack for short lines, process heap beyond 1024 units), up to the
-  Windows limit
+- **`.shim` parsing** — `path`, accumulating `args`, `cwd`, `elevate`, and the
+  `env:` / `env?:` / `env!:` environment entries
+- **Data-sized buffers** — every `.shim` field, the `.shim` file, and the
+  command line are sized to the data (process heap); nothing is silently cut at
+  512 units or 4 KiB
+- **Full-length argument forwarding** — up to the Windows command-line limit
 
 ## Performance
 
-> Benchmark measured on the **GUI variant** (`hok-shim-gui`, the former single
-> `hok-shim` binary). The console variant (`hok-shim`) is expected to match —
-> the bottleneck is `CreateProcessW`, not shim logic — but numbers should be
-> re-measured when convenient.
+> Measured on the **console variant** with `scripts/benchmark_shims.py`
+> (2026-12, Windows x64, console target `whoami.exe`, 80 interleaved rounds,
+> median). Numbers move with AV/scheduler state; compare medians, not single runs.
 
-Benchmarked with `C:\Windows\System32\whoami.exe` (console) via Python `subprocess.run` — 10 warmup + 30 measured runs. Architecture: x64. All shims use the same `.shim` file (`path = C:\Windows\System32\whoami.exe`).
+| Implementation | Median | Overhead vs direct | Size |
+|---------------|--------|-------------------:|-----:|
+| Direct (no shim) | 37.2 ms | — | — |
+| **hok-shim** | **65.8 ms** | **+28.6 ms** | **13.5 KB** |
+| Zig shim 0.1.2 | 68.0 ms | +30.8 ms | 71.5 KB |
+| Rust shim 0.1.1 | 68.8 ms | +31.7 ms | 121 KB |
+| C++ shim 0.1.1 | 70.6 ms | +33.4 ms | 158 KB |
+| kiennq 3.1.2 (Scoop, deprecated) | 87.5 ms | +50.3 ms | 133 KB |
+| shim 71 (Scoop, deprecated) | 87.7 ms | +50.5 ms | 112 KB |
+| scoopcs 1.1.0 (Scoop, deprecated) | 154.5 ms | +117.3 ms | 9.5 KB |
+| C# shim 0.1.1 | 181.2 ms | +144.0 ms | 14.5 KB |
+| Scoop develop 0.6.1 (default) | 204.1 ms | +166.9 ms | 25.0 KB |
 
-| Implementation | Mean | Extra vs Direct | Size |
-|---------------|------|----------------:|-----:|
-| Direct (no shim) | 29.7 ms | — | — |
-| **hok-shim (no_std)** | **51.7 ms** | **+22.0 ms** | **12 KB** 🥇 |
-| Rust (upstream) | 54.9 ms | +24.7 ms | 121 KB |
-| Zig (upstream) | 53.9 ms | +23.7 ms | 71 KB |
-| C++ (upstream) | 56.9 ms | +26.6 ms | 158 KB |
-| C# (upstream) | 107.3 ms | +77.0 ms | 14 KB |
-
-hok-shim has the **smallest binary** (12 KB, 6–13× smaller than other native shims) and **competitive speed** (+22 ms overhead vs +24–27 ms for Rust/Zig/C++). All native shims perform similarly — the bottleneck is CreateProcessW, not shim logic.
+hok-shim has the **smallest native binary** (13.5 KB vs 25 KB for Scoop's
+current template and 70–160 KB for the third-party shims) and is the **fastest
+native shim** in this harness. The ~167 ms fixed cost measured for Scoop's
+0.6.1 template has not been root-caused; it is visible for both `whoami.exe` and
+`cmd /c exit` targets, so it is shim-side, not target-side.
 
 Key optimization: `AttachConsole` for console targets avoids Windows allocating a new console (~400ms penalty) when a GUI-subsystem shim starts a console child.
-
-For GUI targets (e.g. notepad), shim overhead is near-zero since no console allocation is needed. Direct measurement of GUI launch time is unreliable (dominated by GUI framework initialization), but all native shims show <10ms `Popen` overhead vs 60ms+ for direct AppX resolution.
 
 ## Benchmarking
 
@@ -138,41 +169,40 @@ To reproduce benchmark results:
 # Build hok-shim
 cargo build -p hok-shim --release
 
-# Run benchmark (requires Python)
+# Run benchmark (requires Python; reads the sibling ../Scoop checkout when present,
+# override SCOOP_SHIMS / SHIM_TEST for another layout)
 python scripts/benchmark_shims.py
-
-# For upstream comparison, download shims from:
-# https://github.com/ScoopInstaller/Shim/releases
-# and place in shim_test/{name}/shim.exe
+```
 
 ## Specification Compliance
 
 | Requirement | Status | Notes |
 |-------------|--------|-------|
-| `path` | ✅ | Supports `~\\..\\` and absolute paths |
-| `args` | ✅ | |
+| `path` | ✅ | `~\..\` (hok extension), absolute and relative paths |
+| `args` | ✅ | Repeatable; lines accumulate as command-line text |
 | `cwd` / `workdir` | ✅ | Both field names accepted |
 | `elevate` / `runas` | ✅ | Both field names accepted |
-| Environment variable overrides | ✅ | Unknown fields set as env vars |
+| Environment overrides | ✅ | Bare, `env:`, `env?:` (default) and `env!:` (force) |
 | Comments `#` `;` `//` | ✅ | |
-| Value quoting `"..."` | ✅ | |
-| `%ENV%` expansion | ✅ | Via `ExpandEnvironmentStringsW` |
-| `%~dp0` expansion | ✅ | In `args` and `cwd` only; all occurrences replaced |
+| Value quoting `"..."` | ✅ | Field values unquoted; `args` keeps quotes as syntax |
+| `%ENV%` expansion | ✅ | `path`, `cwd`, env values — not `args` |
+| `%~dp0` expansion | ✅ | Target dir in `args`/`cwd`/env; shim dir in `path` |
+| No field / file size cap | ✅ | Sized to the data |
 | User argument forwarding | ✅ | Appended after `args` from `.shim` |
 | Exit code forwarding | ✅ | |
 | UTF-8 BOM | ✅ | Automatically stripped |
 | Case-insensitive keys | ✅ | |
-| `~\\..\\` path resolution | ✅ | Resolved relative to shim directory |
+| `~\..\` path resolution | ✅ | Resolved relative to shim directory |
 | GUI subsystem detection | ✅ | Via PE header parsing (no `shell32`) |
 
 ## Implementation
 
 - Language: Rust (`#![no_std]`, `#![no_main]`)
 - Dependencies: **zero** — all raw Win32 FFI via `extern "system"`
-- Memory: no `alloc` crate; short-lived fixed buffers on the stack, plus a
-  process-heap command-line buffer only when the arguments exceed 1024 UTF-16
-  units
-- Binary size: **12 KB** release build (fully spec-compliant)
+- Memory: no `alloc` crate; `.shim` field strings and the file are process-heap
+  buffers sized to the data and freed on drop; the command line uses an inline
+  1024-unit buffer for short lines and a heap buffer beyond that
+- Binary size: **13.5 KB** release build
 - Imported DLLs: `kernel32.dll` + `shell32.dll` (elevation only)
 - Ctrl+C forwarding via `SetConsoleCtrlHandler(ignore_ctrl_c, TRUE)` — real handler function returns TRUE, letting child process receive the signal via console inheritance
 

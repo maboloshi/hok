@@ -58,7 +58,7 @@ design rationale in `DESIGN.md`; user guide in `README.md`; this section highlig
   that enum, not the directory listing, is the command count). `src/eventloop.rs` async loop; `src/output.rs`
   style; `src/cui.rs` prompts; `src/scoop_handler.rs`; `src/i18n.rs` two-pass lang detect.
   `crates/libscoop/` install flow/extract/shim/persist/manifest/download/resolve/sync; `crates/libscoop/src/internal/`
-  submodules (the module list lives in the directory — not enumerated here; it has drifted twice). `hok-shim` shared core in `crates/hok-shim/src/lib.rs` (`no_std`, stack buffers + process-heap command line; Scoop Shim format) + bins
+  submodules (the module list lives in the directory — not enumerated here; it has drifted twice). `hok-shim` shared core in `crates/hok-shim/src/lib.rs` (`no_std`, data-sized process-heap `.shim` strings and command line; Scoop develop 0.6.1 `.shim` semantics) + bins
   `hok-shim` (console) / `hok-shim-gui` differing only by PE subsystem.
 - **Commands list:** `alias`, `ci-auto-pr`, `bucket`, `cache`, `cat`, `checkhashes`, `checkup`,
   `checkurls`, `checkver`, `cleanup`, `completions`, `config`, `create`, `depends`, `download`,

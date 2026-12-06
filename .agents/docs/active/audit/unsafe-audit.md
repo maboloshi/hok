@@ -11,19 +11,23 @@
 | hok（root） | ✅ deny | 0 | 无 unsafe，直接 deny |
 | libscoop | ✅ deny | 18→16 | env.rs 1 处已消除；os.rs/permission.rs 模块级豁免 |
 | hok-i18n-derive | ✅ deny | 0 | proc-macro，零 unsafe，直接 deny |
-| hok-shim | ⚠️ deny + crate 级 allow | 67 | no_std FFI 本质，整 crate 豁免（方案 B）；2026-12 重新统计（见下） |
+| hok-shim | ⚠️ deny + crate 级 allow | 77 | no_std FFI 本质，整 crate 豁免（方案 B）；2026-12 二次对齐后重新统计（见下） |
 | innospect | ✅ deny（既有） | 0 真实 | 1 处「unsafe」字样仅出现在注释中，误报。**2026-09-19 起 vendored crate 已退役**，改用 registry `innospect 0.1.4`（其 manifest 自带同一组 deny lints） |
 
 ## 逐处审计
 
-### crates/hok-shim/src/lib.rs（59 处）— 必要 FFI（shim 本质）
+### crates/hok-shim/src/lib.rs（69 处）— 必要 FFI（shim 本质）
 no_std、no alloc 的 Scoop shim 生成器，整个实现就是 Win32 FFI：
 - shim_memcpy / shim_memset / shim_memcmp（#![no_std] 下为编译器生成的调用提供 CRT 语义）
 - unsafe extern "system" { … } Win32 声明块（CreateProcessW、GetModuleFileNameW、Job 对象等）
-- core::slice::from_raw_parts 固定缓冲区读写、u16_strlen、expand_env、create_job、do_elevate、entry 等
-- **2026-12 新增**：`GetProcessHeap` / `HeapAlloc` / `HeapFree`（同一声明块）— 命令行长度由数据决定，
+- core::slice::from_raw_parts 缓冲区读写、u16_strlen、expand_env、create_job、do_elevate、entry 等
+- **2026-12 第一批**：`GetProcessHeap` / `HeapAlloc` / `HeapFree` — 命令行长度由数据决定，
   短行仍走栈缓冲（1024 单元），超出才按实际长度分配进程堆缓冲；分配由 `CmdLine` 独占并在 `Drop` 里成对释放，
   `CreateProcessW` 返回后 / `do_elevate` 结束时即释放。上限取 Windows 命令行限制 32767 单元，超限显式写 stderr。
+- **2026-12 第二批（对齐 Scoop develop 0.6.1）**：`HeapReAlloc`（`WStr` 扩容与 `.shim` 整文件读取）。
+  `.shim` 字段（`path`/`args`/`cwd`/env 值）改为 `WStr`：进程堆缓冲按数据增长，`Drop` 成对 `HeapFree`；
+  `.shim` 文件整读（不再 4096 字节截断）；`GetEnvironmentVariableW`（同一声明块）只用于判断
+  `env:`/`env?:`/裸键的“未设置才生效”，不做写入。所有缓冲的生命周期都在单次 `entry()` 内，无静态/跨线程共享。
 - **分类**：必要 FFI，deny 不现实 → **crate 级 #![allow(unsafe_code)]（方案 B，附理由注释）**
 
 ### crates/hok-shim/src/bin/hok-shim.rs / hok-shim-gui.rs（各 4 处）— 必要 FFI

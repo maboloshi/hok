@@ -212,6 +212,19 @@ pub enum ShimType {
 
 // ─── Shim model & generation ────────────────────────────────────────────────
 
+/// Render one `args` value for the `.shim` metadata.
+///
+/// The shim treats the value as command-line text, so an element that is empty
+/// or contains whitespace needs its own quote pair; everything else is written
+/// verbatim (Scoop's `New-Shim` writes `args = $_` for every element).
+fn shim_arg_line(arg: &str) -> String {
+    if arg.is_empty() || arg.chars().any(char::is_whitespace) {
+        format!("\"{arg}\"")
+    } else {
+        arg.to_string()
+    }
+}
+
 /// Write the native shim for an executable target: the embedded hok-shim
 /// stub (console/GUI variant chosen by the target's PE subsystem) plus the
 /// `.shim` metadata file (the ownership carrier). Shared by the package
@@ -273,14 +286,18 @@ fn write_exe_shim(
     // path (`path = "$resolved_path"`, where `$resolved_path` is
     // the `Convert-Path` result); hok previously wrote a
     // `~\..\apps\...` relative form.
-    let meta_content = if let Some(args) = &shim.args {
-        format!(
-            "path = \"{target_abs}\"\r\nargs = \"{}\"\r\n",
-            args.join(" ")
-        )
-    } else {
-        format!("path = \"{target_abs}\"\r\n")
-    };
+    let mut meta_content = format!("path = \"{target_abs}\"\r\n");
+    if let Some(args) = &shim.args {
+        // Scoop's `New-Shim` writes one `args = ` line per element
+        // (`lib/shim.ps1:216`), and the shim concatenates those values as
+        // command-line text. Emitting one joined, wholly-quoted line instead
+        // would turn `["--flag", "value"]` into a single quoted argument.
+        // An element that is empty or contains whitespace still needs its own
+        // quote pair to survive command-line tokenisation.
+        for arg in args {
+            meta_content.push_str(&format!("args = {}\r\n", shim_arg_line(arg)));
+        }
+    }
     std::fs::write(&shim_meta, meta_content.as_bytes())?;
 
     if let Some(tx) = session.emitter() {
@@ -1338,7 +1355,7 @@ mod tests {
     fn test_add_exe_shim_args_line_only_when_args_present() {
         // A two-element bin (`[path, name]`) must not emit an empty
         // `args = ""` line (upstream: `if ($arg) { ... }` skips it); a bin
-        // with args writes `args = "<args>"`.
+        // with args writes one `args = <element>` line per argument.
         let root = test_utils::tmpdir("shim_args_line");
         let session = test_utils::test_session(&root);
 
@@ -1362,7 +1379,7 @@ mod tests {
         .unwrap();
         let meta2 = std::fs::read_to_string(root.join("shims/bar.shim")).unwrap();
         assert!(
-            meta2.contains("args = \"--version\""),
+            meta2.contains("args = --version"),
             "args line expected: {meta2}"
         );
     }
@@ -1726,7 +1743,7 @@ mod tests {
         let shims = session.shims_dir();
         let meta = std::fs::read_to_string(shims.join("mytool.shim")).unwrap();
         assert!(
-            meta.contains("args = \"--flag value\""),
+            meta.contains("args = --flag\r\nargs = value\r\n"),
             "args in meta: {meta}"
         );
 

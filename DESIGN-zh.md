@@ -95,7 +95,7 @@ CLI 是全异步的：`#[tokio::main]`，库内每条触碰 I/O、网络或子�
 
 ## 6. Shim 与 i18n 的设计
 
-**native shim。** `hok-shim.exe` 取代生成的 `.cmd` 包装器：`#![no_std]`、固定缓冲区、Win32 FFI，嵌入 hok 二进制，并以两个**只差 PE 子系统**的二进制构建——`hok-shim`（console）与 `hok-shim-gui`（GUI，不弹控制台窗口，shell 不等待）。
+**native shim。** `hok-shim.exe` 取代生成的 `.cmd` 包装器：`#![no_std]`、`.shim` 字段与命令行按数据分配（进程堆）、Win32 FFI，嵌入 hok 二进制，并以两个**只差 PE 子系统**的二进制构建——`hok-shim`（console）与 `hok-shim-gui`（GUI，不弹控制台窗口，shell 不等待）。
 
 | 实现 | 平均耗时 | 开销 | 体积 |
 |---|---|---|---|

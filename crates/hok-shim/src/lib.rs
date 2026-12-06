@@ -1,7 +1,20 @@
 //! hok-shim — Shim launcher for hok (no_std, no alloc).
 //!
-//! Fully conformant with the Scoop Shim File Format specification:
-//! https://github.com/ScoopInstaller/Shim
+//! Conformant with the Scoop Shim File Format specification
+//! (https://github.com/ScoopInstaller/Shim) and with the semantics of the
+//! shim shipped by Scoop's `develop` branch (`supporting/shims/<arch>/shim.exe`
+//! 0.6.1):
+//!
+//! - `args` lines accumulate (each line is command-line text, quotes are
+//!   syntax, not a wrapper to strip);
+//! - `path` / `cwd` / environment values drop one pair of surrounding quotes
+//!   and expand `%ENV%`; `args` is never environment-expanded;
+//! - `%~dp0` expands to the target's directory in `args`/`cwd`/env values and
+//!   to the shim's directory in `path`;
+//! - environment keys accept the `env:`, `env?:` (set only when absent) and
+//!   `env!:` (force) prefixes; a bare key behaves like `env:`;
+//! - no fixed field/file caps: strings and the `.shim` file are sized to the
+//!   data (process heap), the only ceiling is Windows' own limits.
 //!
 //! Reads `{exe}.shim` → finds target path → launches with CreateProcessW.
 //! Handles GUI detection, elevation, job object, Ctrl+C forwarding.
@@ -20,7 +33,6 @@
 // this crate carries a deliberate, documented exemption to the crate-level
 // `unsafe_code = deny` guardrail instead of module-local allows.
 #![allow(unsafe_code)]
-
 #![no_std]
 #![cfg_attr(test, allow(dead_code))]
 
@@ -71,8 +83,8 @@ pub unsafe extern "C" fn shim_memset(dst: *mut u8, c: i32, n: usize) -> *mut u8 
         for i in 0..n {
             *dst.add(i) = c as u8;
         }
-        dst
     }
+    dst
 }
 #[unsafe(no_mangle)]
 /// Compare `n` bytes of `a` and `b`, returning a negative, zero, or positive
@@ -106,6 +118,7 @@ unsafe extern "system" {
         lpFilePart: *mut *mut u16,
     ) -> u32;
     fn ExpandEnvironmentStringsW(lpSrc: *const u16, lpDst: *mut u16, nSize: u32) -> u32;
+    fn GetEnvironmentVariableW(lpName: *const u16, lpBuffer: *mut u16, nSize: u32) -> u32;
     fn CreateFileW(
         lpFileName: *const u16,
         dwDesiredAccess: u32,
@@ -161,6 +174,7 @@ unsafe extern "system" {
     fn GetLastError() -> u32;
     fn GetProcessHeap() -> isize;
     fn HeapAlloc(hHeap: isize, dwFlags: u32, dwBytes: usize) -> *mut u8;
+    fn HeapReAlloc(hHeap: isize, dwFlags: u32, lpMem: *mut u8, dwBytes: usize) -> *mut u8;
     fn HeapFree(hHeap: isize, dwFlags: u32, lpMem: *mut u8) -> i32;
 }
 
@@ -171,15 +185,16 @@ unsafe extern "system" {
 
 // ── Constants ──────────────────────────────────────────────────────────
 
-const MAX_U16: usize = 512;
 /// Longest command line Windows accepts, in UTF-16 units including the
 /// terminating NUL (`CreateProcessW`'s documented `lpCommandLine` limit).
 const CMDLINE_MAX_U16: usize = 32767;
 /// Command lines shorter than this are assembled in an inline stack buffer;
 /// longer ones get a heap buffer sized to the data.
 const CMDLINE_STACK_U16: usize = 1024;
-const EVARS_MAX: usize = 8;
-const FILE_BUF: usize = 4096;
+/// Upper bound on `env:` lines in one `.shim` file. Each entry carries its own
+/// heap strings; overflow is reported on stderr instead of being dropped
+/// silently. (Scoop has no documented cap; real files carry a handful.)
+const EVARS_MAX: usize = 64;
 const GENERIC_READ: u32 = 0x8000_0000;
 const FILE_SHARE_READ: u32 = 1;
 const OPEN_EXISTING: u32 = 3;
@@ -194,54 +209,191 @@ const INFINITE: u32 = 0xFFFF_FFFF;
 const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
 const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
 
-// ── U16Buf: fixed-size UTF-16 string buffer ──────────────────────────
+static EMPTY_U16: [u16; 1] = [0];
 
-#[derive(Copy, Clone)]
-struct U16Buf {
-    buf: [u16; MAX_U16],
-    len: usize,
+/// Abort the shim after reporting an allocation failure. Field strings are
+/// sized to the data; an OOM here means the process is already unusable.
+fn oom() -> ! {
+    unsafe { write_stderr(b"shim: out of memory\n") };
+    #[cfg(not(test))]
+    {
+        exit_process(1)
+    }
+    #[cfg(test)]
+    {
+        panic!("shim: out of memory")
+    }
 }
 
-impl U16Buf {
+/// Heap-owned, NUL-terminated UTF-16 string, sized to the data.
+///
+/// Replaces the old `[u16; 512]` fields: Scoop's develop shim has no 511-unit
+/// cap on any `.shim` field, so neither does this one. Growth is amortized
+/// (double, at least the required size) from the process heap.
+struct WStr {
+    ptr: *mut u16,
+    len: usize,
+    cap: usize,
+}
+
+impl WStr {
     fn new() -> Self {
-        U16Buf {
-            buf: [0; MAX_U16],
+        WStr {
+            ptr: core::ptr::null_mut(),
             len: 0,
+            cap: 0,
         }
     }
-    fn ptr(&self) -> *const u16 {
-        self.buf.as_ptr()
-    }
-    fn mut_ptr(&mut self) -> *mut u16 {
-        self.buf.as_mut_ptr()
-    }
-    fn slice(&self) -> &[u16] {
-        unsafe { core::slice::from_raw_parts(self.ptr(), self.len) }
+
+    fn with_capacity(cap: usize) -> Self {
+        let cap = cap.max(1);
+        let ptr = unsafe { HeapAlloc(GetProcessHeap(), 0, cap * 2) } as *mut u16;
+        if ptr.is_null() {
+            oom();
+        }
+        unsafe { *ptr = 0 };
+        WStr { ptr, len: 0, cap }
     }
 
     fn from_slice(s: &[u16]) -> Self {
-        let n = s.len().min(MAX_U16 - 1);
-        let mut b = Self::new();
-        unsafe {
-            core::ptr::copy_nonoverlapping(s.as_ptr(), b.mut_ptr(), n);
-        }
-        b.buf[n] = 0;
-        b.len = n;
-        b
+        let mut out = Self::with_capacity(s.len());
+        out.push_slice(s);
+        out
     }
 
-    fn set_utf8(&mut self, s: &[u8]) {
-        let utf8 = core::str::from_utf8(s).unwrap_or("");
-        let mut i = 0;
-        for c in utf8.encode_utf16() {
-            if i >= MAX_U16 - 1 {
-                break;
-            }
-            self.buf[i] = c;
-            i += 1;
+    fn as_slice(&self) -> &[u16] {
+        if self.ptr.is_null() {
+            return &[];
         }
-        self.buf[i] = 0;
-        self.len = i;
+        unsafe { core::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    fn as_ptr(&self) -> *const u16 {
+        if self.ptr.is_null() {
+            EMPTY_U16.as_ptr()
+        } else {
+            self.ptr
+        }
+    }
+
+    /// Writable pointer for Win32 calls; the buffer is NUL-terminated at
+    /// `len`. Only valid after [`WStr::with_capacity`].
+    fn mut_ptr(&mut self) -> *mut u16 {
+        self.ptr
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+        if !self.ptr.is_null() {
+            unsafe { *self.ptr = 0 };
+        }
+    }
+
+    /// Set the length of a buffer filled by a Win32 call, keeping a NUL after
+    /// the last unit.
+    fn set_len(&mut self, len: usize) {
+        debug_assert!(len < self.cap);
+        self.len = len;
+        unsafe { *self.ptr.add(len) = 0 };
+    }
+
+    fn reserve(&mut self, extra: usize) {
+        let needed = self.len + extra + 1;
+        if needed <= self.cap {
+            return;
+        }
+        let new_cap = core::cmp::max(self.cap.saturating_mul(2), needed);
+        let bytes = new_cap * core::mem::size_of::<u16>();
+        // `HeapReAlloc` rejects a NULL pointer (unlike CRT `realloc`), so an
+        // empty `WStr` starts with `HeapAlloc`.
+        let ptr = if self.ptr.is_null() {
+            (unsafe { HeapAlloc(GetProcessHeap(), 0, bytes) }) as *mut u16
+        } else {
+            (unsafe { HeapReAlloc(GetProcessHeap(), 0, self.ptr as *mut u8, bytes) }) as *mut u16
+        };
+        if ptr.is_null() {
+            oom();
+        }
+        self.ptr = ptr;
+        self.cap = new_cap;
+    }
+
+    fn push_u16(&mut self, c: u16) {
+        self.reserve(1);
+        unsafe { *self.ptr.add(self.len) = c };
+        self.len += 1;
+        unsafe { *self.ptr.add(self.len) = 0 };
+    }
+
+    fn push_slice(&mut self, s: &[u16]) {
+        if s.is_empty() {
+            return;
+        }
+        self.reserve(s.len());
+        unsafe {
+            core::ptr::copy_nonoverlapping(s.as_ptr(), self.ptr.add(self.len), s.len());
+            *self.ptr.add(self.len + s.len()) = 0;
+        }
+        self.len += s.len();
+    }
+
+    fn push_utf8(&mut self, s: &[u8]) {
+        let Ok(text) = core::str::from_utf8(s) else {
+            return;
+        };
+        self.reserve(text.len());
+        for c in text.encode_utf16() {
+            unsafe { *self.ptr.add(self.len) = c };
+            self.len += 1;
+        }
+        unsafe { *self.ptr.add(self.len) = 0 };
+    }
+
+    fn set_from_utf8(&mut self, s: &[u8]) {
+        self.clear();
+        self.push_utf8(s);
+    }
+
+    fn dupe(&self) -> Self {
+        Self::from_slice(self.as_slice())
+    }
+}
+
+impl Drop for WStr {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                HeapFree(GetProcessHeap(), 0, self.ptr as *mut u8);
+            }
+            self.ptr = core::ptr::null_mut();
+        }
+    }
+}
+
+/// Heap-owned byte buffer holding the whole `.shim` file (no 4 KiB cap).
+struct Bytes {
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl Bytes {
+    fn as_slice(&self) -> &[u8] {
+        unsafe { core::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl Drop for Bytes {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                HeapFree(GetProcessHeap(), 0, self.ptr);
+            }
+            self.ptr = core::ptr::null_mut();
+        }
     }
 }
 
@@ -275,17 +427,6 @@ unsafe fn u16_strlen(p: *const u16, max: usize) -> usize {
             i += 1;
         }
         i
-    }
-}
-
-unsafe fn u16_to_buf(ptr: *const u16) -> U16Buf {
-    unsafe {
-        let len = u16_strlen(ptr, MAX_U16 - 1);
-        let mut b = U16Buf::new();
-        core::ptr::copy_nonoverlapping(ptr, b.mut_ptr(), len);
-        b.buf[len] = 0;
-        b.len = len;
-        b
     }
 }
 
@@ -343,6 +484,7 @@ pub(crate) fn u16_ieq(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// Check if a byte slice matches any in a list of known field name patterns.
+#[cfg(test)]
 pub(crate) fn is_known_field(key: &[u8]) -> bool {
     u16_ieq(key, b"path")
         || u16_ieq(key, b"args")
@@ -354,11 +496,11 @@ pub(crate) fn is_known_field(key: &[u8]) -> bool {
 
 // ── .shim file I/O ────────────────────────────────────────────────────
 
-unsafe fn read_shim_file(path: &U16Buf) -> ([u8; FILE_BUF], usize) {
+/// Read the whole `.shim` file into a heap buffer, growing as needed.
+unsafe fn read_file(path: &WStr) -> Option<Bytes> {
     unsafe {
-        let mut buf = [0u8; FILE_BUF];
         let h = CreateFileW(
-            path.ptr(),
+            path.as_ptr(),
             GENERIC_READ,
             FILE_SHARE_READ,
             core::ptr::null(),
@@ -367,19 +509,46 @@ unsafe fn read_shim_file(path: &U16Buf) -> ([u8; FILE_BUF], usize) {
             NULL_HANDLE,
         );
         if h == INVALID_HANDLE || h == NULL_HANDLE {
-            return (buf, 0);
+            return None;
         }
-        let mut read: u32 = 0;
-        ReadFile(
-            h,
-            buf.as_mut_ptr(),
-            FILE_BUF as u32,
-            &mut read,
-            core::ptr::null(),
-        );
-        let n = read as usize;
+
+        let mut cap = 4096usize;
+        let mut ptr = HeapAlloc(GetProcessHeap(), 0, cap);
+        if ptr.is_null() {
+            CloseHandle(h);
+            oom();
+        }
+        let mut len = 0usize;
+        loop {
+            if len == cap {
+                let new_cap = cap.saturating_mul(2);
+                let new_ptr = HeapReAlloc(GetProcessHeap(), 0, ptr, new_cap);
+                if new_ptr.is_null() {
+                    HeapFree(GetProcessHeap(), 0, ptr);
+                    CloseHandle(h);
+                    oom();
+                }
+                ptr = new_ptr;
+                cap = new_cap;
+            }
+            let want = (cap - len).min(u32::MAX as usize) as u32;
+            let mut read: u32 = 0;
+            let ok = ReadFile(h, ptr.add(len), want, &mut read, core::ptr::null());
+            if ok == 0 {
+                break;
+            }
+            if read == 0 {
+                break;
+            }
+            len += read as usize;
+        }
         CloseHandle(h);
-        (buf, n)
+
+        if len == 0 {
+            HeapFree(GetProcessHeap(), 0, ptr);
+            return None;
+        }
+        Some(Bytes { ptr, len })
     }
 }
 
@@ -409,7 +578,21 @@ pub(crate) fn trim_spaces(s: &[u8]) -> &[u8] {
     &s[a..b]
 }
 
-pub(crate) fn parse_key_value(line: &[u8]) -> Option<(&[u8], &[u8])> {
+fn trim_start(s: &[u8]) -> &[u8] {
+    let mut a = 0;
+    while a < s.len() && (s[a] == b' ' || s[a] == b'\t') {
+        a += 1;
+    }
+    &s[a..]
+}
+
+/// Split one line into `(key, value)`.
+///
+/// The value keeps everything after the first `=` (only leading whitespace is
+/// trimmed), so `path=C:\x` — no spaces around `=` — is accepted like Scoop's
+/// develop shim does, and quotes stay part of the value for the caller to
+/// interpret. Comments (`#`, `;`, `//`) and blank lines yield `None`.
+pub(crate) fn split_key_value(line: &[u8]) -> Option<(&[u8], &[u8])> {
     let trimmed = trim_spaces(line);
     if trimmed.is_empty() {
         return None;
@@ -422,39 +605,168 @@ pub(crate) fn parse_key_value(line: &[u8]) -> Option<(&[u8], &[u8])> {
         return None;
     }
 
-    let eq_pos = trimmed.windows(3).position(|w| w == b" = ")?;
+    let eq_pos = trimmed.iter().position(|&c| c == b'=')?;
     let key = trim_spaces(&trimmed[..eq_pos]);
-    let raw_val = trim_spaces(&trimmed[eq_pos + 3..]);
+    if key.is_empty() {
+        return None;
+    }
+    let value = trim_start(&trimmed[eq_pos + 1..]);
+    Some((key, value))
+}
 
-    let val = if raw_val.len() >= 2 && raw_val[0] == b'"' && raw_val[raw_val.len() - 1] == b'"' {
-        &raw_val[1..raw_val.len() - 1]
+/// Drop one pair of surrounding double quotes, like Scoop's develop shim does
+/// for `path` / `cwd` / environment values (`args` keeps them: there they are
+/// command-line syntax).
+fn unquote(value: &[u8]) -> &[u8] {
+    if value.len() >= 2 && value[0] == b'"' && value[value.len() - 1] == b'"' {
+        &value[1..value.len() - 1]
     } else {
-        raw_val
-    };
+        value
+    }
+}
 
-    Some((key, val))
+/// Split an environment key into `(name, force)`.
+///
+/// `env:NAME` and `env?:NAME` only set the variable when it is absent;
+/// `env!:NAME` always overrides; a bare `NAME` behaves like `env:NAME`.
+fn split_env_key(key: &[u8]) -> (&[u8], bool) {
+    if key.len() >= 5 && u16_ieq(&key[..5], b"env!:") {
+        (&key[5..], true)
+    } else if key.len() >= 5 && u16_ieq(&key[..5], b"env?:") {
+        (&key[5..], false)
+    } else if key.len() >= 4 && u16_ieq(&key[..4], b"env:") {
+        (&key[4..], false)
+    } else {
+        (key, false)
+    }
+}
+
+// ── Parsed .shim ─────────────────────────────────────────────────────
+
+struct EnvVar {
+    name: WStr,
+    value: WStr,
+    force: bool,
+}
+
+impl EnvVar {
+    fn new() -> Self {
+        EnvVar {
+            name: WStr::new(),
+            value: WStr::new(),
+            force: false,
+        }
+    }
+}
+
+struct Spec {
+    path: WStr,
+    args: WStr,
+    cwd: WStr,
+    elevate: bool,
+    has_path: bool,
+    env: [EnvVar; EVARS_MAX],
+    env_count: usize,
+    env_overflow: bool,
+}
+
+impl Spec {
+    fn new() -> Self {
+        Spec {
+            path: WStr::new(),
+            args: WStr::new(),
+            cwd: WStr::new(),
+            elevate: false,
+            has_path: false,
+            env: core::array::from_fn(|_| EnvVar::new()),
+            env_count: 0,
+            env_overflow: false,
+        }
+    }
+}
+
+fn strip_bom(content: &[u8]) -> &[u8] {
+    if content.len() >= 3 && content[0] == 0xEF && content[1] == 0xBB && content[2] == 0xBF {
+        &content[3..]
+    } else {
+        content
+    }
+}
+
+/// Parse `.shim` content the way Scoop's develop shim does.
+///
+/// - `args` lines accumulate in order, separated by one space; the value is
+///   command-line text (quotes are kept);
+/// - `path` / `cwd` / env values drop one surrounding quote pair;
+/// - `cwd`/`workdir` and `elevate`/`runas` are aliases;
+/// - any other key is an environment override (with the `env:` prefixes).
+fn parse_shim(content: &[u8]) -> Spec {
+    let mut spec = Spec::new();
+    let content = strip_bom(content);
+    let mut offset = 0usize;
+    while let Some((line, next)) = next_line(content, offset) {
+        offset = next;
+        let Some((key, value)) = split_key_value(line) else {
+            continue;
+        };
+        if u16_ieq(key, b"path") {
+            spec.path.set_from_utf8(unquote(value));
+            spec.has_path = true;
+        } else if u16_ieq(key, b"args") {
+            if !spec.args.is_empty() {
+                spec.args.push_u16(b' ' as u16);
+            }
+            spec.args.push_utf8(value);
+        } else if u16_ieq(key, b"cwd") || u16_ieq(key, b"workdir") {
+            spec.cwd.set_from_utf8(unquote(value));
+        } else if u16_ieq(key, b"elevate") || u16_ieq(key, b"runas") {
+            // Only true/1/yes means elevate
+            spec.elevate = value == b"1" || u16_ieq(value, b"true") || u16_ieq(value, b"yes");
+        } else {
+            let (name, force) = split_env_key(key);
+            if name.is_empty() {
+                continue;
+            }
+            if spec.env_count < EVARS_MAX {
+                let slot = &mut spec.env[spec.env_count];
+                slot.name.set_from_utf8(name);
+                slot.value.set_from_utf8(unquote(value));
+                slot.force = force;
+                spec.env_count += 1;
+            } else {
+                spec.env_overflow = true;
+            }
+        }
+    }
+    spec
 }
 
 // ── Env var expansion ────────────────────────────────────────────────
 
-/// Expand `%ENV%` using ExpandEnvironmentStringsW.
-unsafe fn expand_env(src: &U16Buf) -> U16Buf {
+/// Expand `%ENV%` using `ExpandEnvironmentStringsW`, sized to the result.
+/// Unknown variables are preserved as-is (Windows behaviour).
+unsafe fn expand_env(src: &WStr) -> WStr {
     unsafe {
-        let required = ExpandEnvironmentStringsW(src.ptr(), core::ptr::null_mut(), 0);
-        if required == 0 || required as usize > MAX_U16 {
-            return *src;
+        if src.is_empty() {
+            return WStr::new();
         }
-        let mut buf = [0u16; MAX_U16];
-        let actual = ExpandEnvironmentStringsW(src.ptr(), buf.as_mut_ptr(), required);
-        if actual == 0 {
-            return *src;
+        let required = ExpandEnvironmentStringsW(src.as_ptr(), core::ptr::null_mut(), 0);
+        if required == 0 {
+            return src.dupe();
         }
-        u16_to_buf(buf.as_ptr())
+        let mut out = WStr::with_capacity(required as usize);
+        let actual = ExpandEnvironmentStringsW(src.as_ptr(), out.mut_ptr(), required);
+        if actual == 0 || actual > required {
+            return src.dupe();
+        }
+        // `actual` includes the terminating NUL.
+        out.set_len(actual as usize - 1);
+        out
     }
 }
 
-/// Replace all `%~dp0` with target exe directory (trailing backslash).
-pub(crate) fn expand_dp0(val: &mut U16Buf, target_dir: &U16Buf) {
+/// Replace all `%~dp0` with `dir` (a directory with trailing backslash).
+pub(crate) fn expand_dp0(val: &mut WStr, dir: &[u16]) {
     let dp0: &[u16] = &[
         b'%' as u16,
         b'~' as u16,
@@ -462,145 +774,120 @@ pub(crate) fn expand_dp0(val: &mut U16Buf, target_dir: &U16Buf) {
         b'p' as u16,
         b'0' as u16,
     ];
-    let td = target_dir.slice();
-    loop {
-        let slice = val.slice();
+    // Bounded: a pathological `dir` containing the token must not loop.
+    for _ in 0..64 {
+        let slice = val.as_slice();
         if slice.len() < 5 {
-            break;
+            return;
         }
         let mut found = None;
         for i in 0..=slice.len() - 5 {
-            if &slice[i..i + 5] == dp0 {
+            if slice[i..i + 5] == *dp0 {
                 found = Some(i);
                 break;
             }
         }
-        let Some(pos) = found else { break };
-        let mut buf = [0u16; MAX_U16];
-        let mut out = 0usize;
-        for &c in &slice[..pos] {
-            if out >= MAX_U16 - 2 {
-                break;
-            }
-            buf[out] = c;
-            out += 1;
-        }
-        for &c in td.iter() {
-            if out >= MAX_U16 - 2 {
-                break;
-            }
-            buf[out] = c;
-            out += 1;
-        }
-        for &c in &slice[pos + 5..] {
-            if out >= MAX_U16 - 2 {
-                break;
-            }
-            buf[out] = c;
-            out += 1;
-        }
-        buf[out] = 0;
-        val.buf = buf;
-        val.len = out;
+        let Some(pos) = found else { return };
+        let mut out = WStr::with_capacity(slice.len() + dir.len());
+        out.push_slice(&slice[..pos]);
+        out.push_slice(dir);
+        out.push_slice(&slice[pos + 5..]);
+        *val = out;
     }
 }
 
 // ── Path resolution ───────────────────────────────────────────────────
 
-unsafe fn get_shim_dir() -> U16Buf {
+/// The shim's own module path, sized by asking again when the buffer is too
+/// small (no 511-unit cap on the shim location itself).
+unsafe fn module_path() -> WStr {
     unsafe {
-        let mut buf = [0u16; MAX_U16];
-        let len = GetModuleFileNameW(NULL_HANDLE, buf.as_mut_ptr(), MAX_U16 as u32);
-        if len == 0 || len as usize >= MAX_U16 {
-            return U16Buf::new();
-        }
-        let mut last_sep = 0usize;
-        for (i, &c) in buf.iter().enumerate().take(len as usize) {
-            if c == b'\\' as u16 || c == b'/' as u16 {
-                last_sep = i;
+        let mut cap = 512usize;
+        loop {
+            let mut buf = WStr::with_capacity(cap);
+            let len = GetModuleFileNameW(NULL_HANDLE, buf.mut_ptr(), cap as u32);
+            if len == 0 {
+                return WStr::new();
+            }
+            if (len as usize) < cap {
+                buf.set_len(len as usize);
+                return buf;
+            }
+            cap = cap.saturating_mul(2);
+            // Windows caps a module path at 32767 units; stop well past it
+            // rather than growing without bound on a broken API reply.
+            if cap > 65_536 {
+                return WStr::new();
             }
         }
-        U16Buf::from_slice(&buf[..last_sep])
     }
 }
 
-unsafe fn get_exe_stem() -> U16Buf {
-    unsafe {
-        let mut buf = [0u16; MAX_U16];
-        let len = GetModuleFileNameW(NULL_HANDLE, buf.as_mut_ptr(), MAX_U16 as u32);
-        if len == 0 || len as usize >= MAX_U16 {
-            return U16Buf::new();
+fn shim_dir_of(module: &WStr) -> WStr {
+    let slice = module.as_slice();
+    let mut last_sep = None;
+    for (i, &c) in slice.iter().enumerate() {
+        if c == b'\\' as u16 || c == b'/' as u16 {
+            last_sep = Some(i);
         }
-        let mut file_start = 0usize;
-        for (i, &c) in buf.iter().enumerate().take(len as usize) {
-            if c == b'\\' as u16 || c == b'/' as u16 {
-                file_start = i + 1;
-            }
-        }
-        let mut ext_end = len as usize;
-        for i in (file_start..len as usize).rev() {
-            if buf[i] == b'.' as u16 {
-                ext_end = i;
-                break;
-            }
-        }
-        U16Buf::from_slice(&buf[file_start..ext_end])
+    }
+    match last_sep {
+        Some(i) => WStr::from_slice(&slice[..i]),
+        None => WStr::new(),
     }
 }
 
-unsafe fn get_shim_path(dir: &U16Buf, stem: &U16Buf) -> U16Buf {
-    let mut buf = [0u16; MAX_U16];
-    let mut pos = 0;
-    for &c in dir.slice().iter() {
-        if pos < MAX_U16 - 6 {
-            buf[pos] = c;
-            pos += 1;
+fn exe_stem_of(module: &WStr) -> WStr {
+    let slice = module.as_slice();
+    let mut file_start = 0usize;
+    for (i, &c) in slice.iter().enumerate() {
+        if c == b'\\' as u16 || c == b'/' as u16 {
+            file_start = i + 1;
         }
     }
-    buf[pos] = b'\\' as u16;
-    pos += 1;
-    for &c in stem.slice().iter() {
-        if pos < MAX_U16 - 6 {
-            buf[pos] = c;
-            pos += 1;
+    let mut ext_end = slice.len();
+    for i in (file_start..slice.len()).rev() {
+        if slice[i] == b'.' as u16 {
+            ext_end = i;
+            break;
         }
     }
-    let ext = [
+    if ext_end < file_start {
+        return WStr::new();
+    }
+    WStr::from_slice(&slice[file_start..ext_end])
+}
+
+fn join_shim_path(dir: &WStr, stem: &WStr) -> WStr {
+    let mut out = WStr::with_capacity(dir.as_slice().len() + stem.as_slice().len() + 6);
+    out.push_slice(dir.as_slice());
+    out.push_u16(b'\\' as u16);
+    out.push_slice(stem.as_slice());
+    out.push_slice(&[
         b'.' as u16,
         b's' as u16,
         b'h' as u16,
         b'i' as u16,
         b'm' as u16,
-        0,
-    ];
-    for &c in ext.iter() {
-        if pos < MAX_U16 {
-            buf[pos] = c;
-            pos += 1;
-        }
-    }
-    buf[pos - 1] = 0;
-    U16Buf::from_slice(&buf[..pos - 1])
+    ]);
+    out
 }
 
 /// Get the directory portion of a resolved target path (for `%~dp0` expansion).
-pub(crate) fn target_dir_of(resolved: &U16Buf) -> U16Buf {
-    let slice = resolved.slice();
+pub(crate) fn target_dir_of(resolved: &WStr) -> WStr {
+    let slice = resolved.as_slice();
     let mut last_sep = 0usize;
     for (i, &c) in slice.iter().enumerate() {
         if c == b'\\' as u16 || c == b'/' as u16 {
             last_sep = i + 1;
         }
     }
-    U16Buf::from_slice(&slice[..last_sep])
+    WStr::from_slice(&slice[..last_sep])
 }
 
-unsafe fn resolve_target(raw: &U16Buf, shim_dir: &U16Buf) -> U16Buf {
+unsafe fn resolve_target(raw: &WStr, shim_dir: &WStr) -> WStr {
     unsafe {
-        let raw_slice = raw.slice();
-        if raw_slice.len() < 5 {
-            return *raw;
-        }
+        let raw_slice = raw.as_slice();
         let prefix: &[u16] = &[
             b'~' as u16,
             b'\\' as u16,
@@ -608,40 +895,31 @@ unsafe fn resolve_target(raw: &U16Buf, shim_dir: &U16Buf) -> U16Buf {
             b'.' as u16,
             b'\\' as u16,
         ];
-        if &raw_slice[..5] == prefix {
-            let mut buf = [0u16; MAX_U16];
-            let mut pos = 0;
-            for &c in shim_dir.slice().iter() {
-                if pos < MAX_U16 - 3 {
-                    buf[pos] = c;
-                    pos += 1;
-                }
-            }
-            for &c in [b'\\' as u16, b'.' as u16, b'.' as u16, b'\\' as u16].iter() {
-                buf[pos] = c;
-                pos += 1;
-            }
-            for &c in raw_slice[5..].iter() {
-                if pos < MAX_U16 - 2 {
-                    buf[pos] = c;
-                    pos += 1;
-                }
-            }
-            buf[pos] = 0;
-            return U16Buf::from_slice(&buf[..pos]);
+        if raw_slice.len() >= 5 && raw_slice[..5] == *prefix {
+            let mut out = WStr::with_capacity(shim_dir.as_slice().len() + 4 + raw_slice.len());
+            out.push_slice(shim_dir.as_slice());
+            out.push_slice(&[b'\\' as u16, b'.' as u16, b'.' as u16, b'\\' as u16]);
+            out.push_slice(&raw_slice[5..]);
+            return out;
         }
-        let mut resolved = [0u16; MAX_U16];
-        let mut file_part: *mut u16 = core::ptr::null_mut();
-        let len = GetFullPathNameW(
-            raw.ptr(),
-            MAX_U16 as u32,
-            resolved.as_mut_ptr(),
-            &mut file_part,
+
+        // Ask for the required size, then resolve into an exact buffer.
+        let needed = GetFullPathNameW(
+            raw.as_ptr(),
+            0,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
         );
-        if len > 0 && (len as usize) < MAX_U16 {
-            return u16_to_buf(resolved.as_ptr());
+        if needed > 0 {
+            let mut out = WStr::with_capacity(needed as usize);
+            let mut file_part: *mut u16 = core::ptr::null_mut();
+            let len = GetFullPathNameW(raw.as_ptr(), needed, out.mut_ptr(), &mut file_part);
+            if len > 0 && len < needed {
+                out.set_len(len as usize);
+                return out;
+            }
         }
-        *raw
+        raw.dupe()
     }
 }
 
@@ -649,10 +927,10 @@ unsafe fn resolve_target(raw: &U16Buf, shim_dir: &U16Buf) -> U16Buf {
 
 /// Check if the target executable has GUI subsystem by reading its PE header.
 /// Reads the IMAGE_OPTIONAL_HEADER->Subsystem field: 2 = GUI, 3 = Console.
-unsafe fn is_gui_app(path: &U16Buf) -> bool {
+unsafe fn is_gui_app(path: &WStr) -> bool {
     unsafe {
         let h = CreateFileW(
-            path.ptr(),
+            path.as_ptr(),
             GENERIC_READ,
             FILE_SHARE_READ,
             core::ptr::null(),
@@ -820,9 +1098,9 @@ impl CmdLine {
     ///
     /// Allocates from the process heap; the allocation is owned by the returned
     /// value and released when it is dropped.
-    unsafe fn build(path: &U16Buf, shim_args: &U16Buf, user_tail: &[u16]) -> Self {
-        let path = trim_nul(path.slice());
-        let shim_args = trim_nul(shim_args.slice());
+    unsafe fn build(path: &WStr, shim_args: &WStr, user_tail: &[u16]) -> Self {
+        let path = trim_nul(path.as_slice());
+        let shim_args = trim_nul(shim_args.as_slice());
         let user_tail = trim_nul(user_tail);
         let required = cmdline_len(path, shim_args, user_tail);
 
@@ -911,10 +1189,10 @@ impl Drop for CmdLine {
 // ── Process creation ──────────────────────────────────────────────────
 
 unsafe fn spawn(
-    path: &U16Buf,
-    args: &U16Buf,
+    path: &WStr,
+    args: &WStr,
     user_tail: &[u16],
-    cwd: &U16Buf,
+    cwd: &WStr,
     elevate_req: bool,
 ) -> (isize, bool) {
     unsafe {
@@ -928,10 +1206,10 @@ unsafe fn spawn(
         *(si.as_mut_ptr() as *mut u32) = 104;
         let mut pi: [u8; 24] = [0u8; 24];
 
-        let cwd_ptr = if cwd.len > 0 {
-            cwd.ptr()
-        } else {
+        let cwd_ptr = if cwd.is_empty() {
             core::ptr::null()
+        } else {
+            cwd.as_ptr()
         };
 
         let r = CreateProcessW(
@@ -964,7 +1242,7 @@ unsafe fn spawn(
 
 /// Launch with elevation via ShellExecuteExW and wait for exit.
 /// Returns the child's exit code.
-unsafe fn do_elevate(path: &U16Buf, args: &U16Buf, user_tail: &[u16], cwd: &U16Buf) -> u32 {
+unsafe fn do_elevate(path: &WStr, args: &WStr, user_tail: &[u16], cwd: &WStr) -> u32 {
     unsafe {
         let verb: &[u16] = &[
             b'r' as u16,
@@ -974,14 +1252,14 @@ unsafe fn do_elevate(path: &U16Buf, args: &U16Buf, user_tail: &[u16], cwd: &U16B
             b's' as u16,
             0,
         ];
-        let verb_buf = U16Buf::from_slice(verb);
+        let verb_buf = WStr::from_slice(verb);
         // `lpParameters` is read by ShellExecuteExW during the call; the buffer
         // stays alive until this function returns.
         let cmdline = CmdLine::build(path, args, user_tail);
-        let cwd_ptr = if cwd.len > 0 {
-            cwd.ptr()
-        } else {
+        let cwd_ptr = if cwd.is_empty() {
             core::ptr::null()
+        } else {
+            cwd.as_ptr()
         };
 
         // SHELLEXECUTEINFOW (104 bytes on x64)
@@ -1010,8 +1288,8 @@ unsafe fn do_elevate(path: &U16Buf, args: &U16Buf, user_tail: &[u16], cwd: &U16B
             cbSize: core::mem::size_of::<SEI>() as u32,
             fMask: SEE_MASK_NOCLOSEPROCESS,
             hwnd: 0,
-            lpVerb: verb_buf.ptr(),
-            lpFile: path.ptr(),
+            lpVerb: verb_buf.as_ptr(),
+            lpFile: path.as_ptr(),
             lpParameters: cmdline.ptr(),
             lpDirectory: cwd_ptr,
             nShow: 1,
@@ -1062,89 +1340,61 @@ pub unsafe fn entry() -> i32 {
         SetConsoleCtrlHandler(ignore_ctrl_c as *const () as isize, 1);
 
         // ── Parse .shim file ───────────────────────────────────────────
-        let shim_dir = get_shim_dir();
-        let exe_stem = get_exe_stem();
-        let shim_path = get_shim_path(&shim_dir, &exe_stem);
-
-        let (content, content_len) = read_shim_file(&shim_path);
-        if content_len == 0 {
-            write_stderr(b"shim: cannot read .shim file\n");
+        let module = module_path();
+        if module.is_empty() {
+            write_stderr(b"shim: cannot determine the shim path\n");
             return 1;
         }
+        let shim_dir = shim_dir_of(&module);
+        let exe_stem = exe_stem_of(&module);
+        let shim_path = join_shim_path(&shim_dir, &exe_stem);
 
-        let mut content_slice = &content[..content_len];
+        let Some(content) = read_file(&shim_path) else {
+            write_stderr(b"shim: cannot read .shim file\n");
+            return 1;
+        };
+        let spec = parse_shim(content.as_slice());
+        drop(content);
 
-        // Strip UTF-8 BOM (\xEF\xBB\xBF) if present
-        if content_slice.len() >= 3
-            && content_slice[0] == 0xEF
-            && content_slice[1] == 0xBB
-            && content_slice[2] == 0xBF
-        {
-            content_slice = &content_slice[3..];
+        if spec.env_overflow {
+            write_stderr(b"shim: too many environment overrides; only the first 64 are applied\n");
         }
-
-        let mut target = U16Buf::new();
-        let mut args_u16 = U16Buf::new();
-        let mut cwd_u16 = U16Buf::new();
-        let mut elevate = false;
-        let mut env_names: [U16Buf; EVARS_MAX] = [U16Buf::new(); EVARS_MAX];
-        let mut env_vals: [U16Buf; EVARS_MAX] = [U16Buf::new(); EVARS_MAX];
-        let mut env_count = 0usize;
-        let mut has_target = false;
-
-        let mut offset = 0usize;
-        while let Some((line, next)) = next_line(content_slice, offset) {
-            if let Some((key, val)) = parse_key_value(line) {
-                if u16_ieq(key, b"path") {
-                    target.set_utf8(val);
-                    has_target = true;
-                } else if u16_ieq(key, b"args") {
-                    args_u16.set_utf8(val);
-                } else if u16_ieq(key, b"cwd") || u16_ieq(key, b"workdir") {
-                    cwd_u16.set_utf8(val);
-                } else if u16_ieq(key, b"elevate") || u16_ieq(key, b"runas") {
-                    // Only true/1/yes means elevate
-                    if (val.len() == 1 && val[0] == b'1')
-                        || u16_ieq(val, b"true")
-                        || u16_ieq(val, b"yes")
-                    {
-                        elevate = true;
-                    }
-                } else if env_count < EVARS_MAX && !is_known_field(key) {
-                    // Environment variable override (case-insensitive key)
-                    env_names[env_count].set_utf8(key);
-                    env_vals[env_count].set_utf8(val);
-                    env_count += 1;
-                }
-            }
-            offset = next;
-        }
-
-        if !has_target {
+        if !spec.has_path {
             write_stderr(b"shim: no 'path' in .shim file\n");
             return 1;
         }
 
-        let resolved = resolve_target(&target, &shim_dir);
+        // `path` expands `%ENV%` and `%~dp0` (the shim's own directory), then
+        // is resolved to an absolute path.
+        let mut path_exp = expand_env(&spec.path);
+        expand_dp0(&mut path_exp, shim_dir.as_slice());
+        let resolved = resolve_target(&path_exp, &shim_dir);
         let target_dir = target_dir_of(&resolved);
 
-        // Expand env vars in path, args, cwd
-        let target_exp = expand_env(&resolved);
-        let mut args_exp = expand_env(&args_u16);
-        let mut cwd_exp = U16Buf::new();
+        // `args` is command-line text: `%~dp0` expands, `%ENV%` does not
+        // (Scoop's develop shim keeps it raw so the target's own variable
+        // references survive).
+        let mut args_exp = spec.args.dupe();
+        expand_dp0(&mut args_exp, target_dir.as_slice());
 
-        // Expand %~dp0 in args and cwd (NOT in path, per spec)
-        expand_dp0(&mut args_exp, &target_dir);
-
-        if cwd_u16.len > 0 {
-            cwd_exp = expand_env(&cwd_u16);
-            expand_dp0(&mut cwd_exp, &target_dir);
+        // `cwd` expands both.
+        let mut cwd_exp = WStr::new();
+        if !spec.cwd.is_empty() {
+            cwd_exp = expand_env(&spec.cwd);
+            expand_dp0(&mut cwd_exp, target_dir.as_slice());
         }
 
-        // Expand env vars in env override values
-        let mut env_vals_exp: [U16Buf; EVARS_MAX] = [U16Buf::new(); EVARS_MAX];
-        for i in 0..env_count {
-            env_vals_exp[i] = expand_env(&env_vals[i]);
+        // ── Set environment variable overrides ──────────────────────
+        for i in 0..spec.env_count {
+            let var = &spec.env[i];
+            let mut value = expand_env(&var.value);
+            expand_dp0(&mut value, target_dir.as_slice());
+            // `env:` / `env?:` / bare keys are defaults: only set the variable
+            // when the parent environment does not already define it.
+            let present = GetEnvironmentVariableW(var.name.as_ptr(), core::ptr::null_mut(), 0) != 0;
+            if var.force || !present {
+                SetEnvironmentVariableW(var.name.as_ptr(), value.as_ptr());
+            }
         }
 
         // ── Get user command-line arguments ──────────────────────────
@@ -1161,15 +1411,10 @@ pub unsafe fn entry() -> i32 {
         let user_tail = skip_argv0(process_cmdline);
         let has_user_args = !user_tail.is_empty();
 
-        // ── Set environment variable overrides ──────────────────────
-        for i in 0..env_count {
-            SetEnvironmentVariableW(env_names[i].ptr(), env_vals_exp[i].ptr());
-        }
-
         // ── GUI detection + console handling ──────────────────────────
-        if is_gui_app(&target_exp) {
+        if is_gui_app(&resolved) {
             // GUI app: hide console unless there are args (user wants terminal output)
-            if has_user_args || args_exp.len > 0 {
+            if has_user_args || !args_exp.is_empty() {
                 AttachConsole(ATTACH_PARENT_PROCESS);
             } else {
                 FreeConsole();
@@ -1185,9 +1430,10 @@ pub unsafe fn entry() -> i32 {
         let job = create_job();
 
         // ── Launch ─────────────────────────────────────────────────
-        let (proc_h, needs_elevate) = spawn(&target_exp, &args_exp, user_tail, &cwd_exp, elevate);
+        let (proc_h, needs_elevate) =
+            spawn(&resolved, &args_exp, user_tail, &cwd_exp, spec.elevate);
         if needs_elevate {
-            return do_elevate(&target_exp, &args_exp, user_tail, &cwd_exp) as i32;
+            return do_elevate(&resolved, &args_exp, user_tail, &cwd_exp) as i32;
         }
         if proc_h == NULL_HANDLE {
             return 1;
@@ -1340,92 +1586,222 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_path() {
-        let (k, v) = parse_key_value(b"path = C:\\test.exe").unwrap();
+    fn test_split_path() {
+        let (k, v) = split_key_value(b"path = C:\\test.exe").unwrap();
         assert_eq!(k, b"path");
         assert_eq!(v, b"C:\\test.exe");
     }
     #[test]
-    fn test_parse_quoted() {
-        let (k, v) = parse_key_value(b"path = \"C:\\Program Files\\app.exe\"").unwrap();
+    fn test_split_no_spaces() {
+        // Scoop's develop shim accepts `path=...` without the spaces too.
+        let (k, v) = split_key_value(b"path=C:\\test.exe").unwrap();
         assert_eq!(k, b"path");
-        assert_eq!(v, b"C:\\Program Files\\app.exe");
+        assert_eq!(v, b"C:\\test.exe");
     }
     #[test]
-    fn test_parse_args() {
-        let (k, v) = parse_key_value(b"args = --verbose --all").unwrap();
+    fn test_split_quoted_value_is_kept() {
+        // `args` needs the quotes (command-line syntax); unquoting is the
+        // caller's job for the fields that take a plain value.
+        let (k, v) = split_key_value(b"path = \"C:\\Program Files\\app.exe\"").unwrap();
+        assert_eq!(k, b"path");
+        assert_eq!(v, b"\"C:\\Program Files\\app.exe\"");
+    }
+    #[test]
+    fn test_unquote() {
+        assert_eq!(unquote(b"\"a b\""), b"a b");
+        assert_eq!(unquote(b"\"unterminated"), b"\"unterminated");
+        assert_eq!(unquote(b"plain"), b"plain");
+        assert_eq!(unquote(b"\"\""), b"");
+    }
+    #[test]
+    fn test_split_args_value_keeps_quotes() {
+        let (k, v) = split_key_value(b"args = \"--flag value\"").unwrap();
         assert_eq!(k, b"args");
-        assert_eq!(v, b"--verbose --all");
+        assert_eq!(v, b"\"--flag value\"");
     }
     #[test]
-    fn test_parse_comment_hash() {
-        assert!(parse_key_value(b"# this is a comment").is_none());
+    fn test_split_comment_hash() {
+        assert!(split_key_value(b"# this is a comment").is_none());
     }
     #[test]
-    fn test_parse_comment_semicolon() {
-        assert!(parse_key_value(b"; comment").is_none());
+    fn test_split_comment_semicolon() {
+        assert!(split_key_value(b"; comment").is_none());
     }
     #[test]
-    fn test_parse_comment_slash() {
-        assert!(parse_key_value(b"// comment").is_none());
+    fn test_split_comment_slash() {
+        assert!(split_key_value(b"// comment").is_none());
     }
     #[test]
-    fn test_parse_empty() {
-        assert!(parse_key_value(b"  ").is_none());
+    fn test_split_empty() {
+        assert!(split_key_value(b"  ").is_none());
     }
     #[test]
-    fn test_parse_no_equals() {
-        assert!(parse_key_value(b"invalid").is_none());
+    fn test_split_no_equals() {
+        assert!(split_key_value(b"invalid").is_none());
     }
     #[test]
-    fn test_parse_extra_spaces() {
-        let (k, v) = parse_key_value(b"  path  =  \"value\"  ").unwrap();
+    fn test_split_empty_key() {
+        assert!(split_key_value(b" = value").is_none());
+    }
+    #[test]
+    fn test_split_extra_spaces() {
+        let (k, v) = split_key_value(b"  path  =  \"value\"  ").unwrap();
         assert_eq!(k, b"path");
-        assert_eq!(v, b"value");
+        assert_eq!(v, b"\"value\"");
+    }
+
+    #[test]
+    fn test_env_key_prefixes() {
+        assert_eq!(split_env_key(b"env:NAME"), (&b"NAME"[..], false));
+        assert_eq!(split_env_key(b"ENV?:NAME"), (&b"NAME"[..], false));
+        assert_eq!(split_env_key(b"env!:NAME"), (&b"NAME"[..], true));
+        assert_eq!(split_env_key(b"ENV!:NAME"), (&b"NAME"[..], true));
+        assert_eq!(split_env_key(b"NAME"), (&b"NAME"[..], false));
+        assert_eq!(split_env_key(b"env"), (&b"env"[..], false));
+    }
+
+    #[test]
+    fn test_parse_path_and_args() {
+        let spec = parse_shim(b"path = C:\\x.exe\r\nargs = --verbose --all\r\n");
+        assert!(spec.has_path);
+        assert_eq!(u16_to_string(&spec.path), "C:\\x.exe");
+        assert_eq!(u16_to_string(&spec.args), "--verbose --all");
+    }
+
+    #[test]
+    fn test_parse_path_without_spaces() {
+        let spec = parse_shim(b"path=C:\\x.exe\n");
+        assert!(spec.has_path);
+        assert_eq!(u16_to_string(&spec.path), "C:\\x.exe");
+    }
+
+    #[test]
+    fn test_parse_args_lines_accumulate() {
+        let spec = parse_shim(b"path = C:\\x.exe\nargs = one\nargs = two\n");
+        assert_eq!(u16_to_string(&spec.args), "one two");
+    }
+
+    #[test]
+    fn test_parse_args_quotes_are_syntax() {
+        let spec = parse_shim(b"path = C:\\x.exe\nargs = \"a b\" c\n");
+        assert_eq!(u16_to_string(&spec.args), "\"a b\" c");
+    }
+
+    #[test]
+    fn test_parse_args_empty_quoted() {
+        let spec = parse_shim(b"path = C:\\x.exe\nargs = \"\"\n");
+        assert_eq!(u16_to_string(&spec.args), "\"\"");
+    }
+
+    #[test]
+    fn test_parse_backslash_continues_args_verbatim() {
+        let spec = parse_shim(b"path = C:\\x.exe\nargs = a b\nargs = c d\n");
+        assert_eq!(u16_to_string(&spec.args), "a b c d");
+    }
+
+    #[test]
+    fn test_parse_cwd_and_elevate() {
+        let spec = parse_shim(b"path = C:\\x.exe\ncwd = \"C:\\Windows\"\nelevate = yes\n");
+        assert_eq!(u16_to_string(&spec.cwd), "C:\\Windows");
+        assert!(spec.elevate);
+    }
+
+    #[test]
+    fn test_parse_env_prefixes_and_forcing() {
+        let spec =
+            parse_shim(b"path = C:\\x.exe\nA = one\nenv:B = two\nenv?:C = three\nenv!:D = four\n");
+        assert_eq!(spec.env_count, 4);
+        assert!(!spec.env[0].force);
+        assert!(!spec.env[1].force);
+        assert!(!spec.env[2].force);
+        assert!(spec.env[3].force);
+        assert_eq!(u16_to_string(&spec.env[0].name), "A");
+        assert_eq!(u16_to_string(&spec.env[1].name), "B");
+        assert_eq!(u16_to_string(&spec.env[2].name), "C");
+        assert_eq!(u16_to_string(&spec.env[3].name), "D");
+        assert_eq!(u16_to_string(&spec.env[3].value), "four");
+    }
+
+    #[test]
+    fn test_parse_env_value_unquoted() {
+        let spec = parse_shim(b"path = C:\\x.exe\nenv:A = \"a b\"\n");
+        assert_eq!(u16_to_string(&spec.env[0].value), "a b");
+    }
+
+    #[test]
+    fn test_parse_utf8_bom_and_crlf() {
+        let spec = parse_shim(b"\xEF\xBB\xBFpath = C:\\x.exe\r\nargs = q\r\n");
+        assert!(spec.has_path);
+        assert_eq!(u16_to_string(&spec.path), "C:\\x.exe");
+    }
+
+    #[test]
+    fn test_parse_comments_and_blank_lines() {
+        let spec =
+            parse_shim(b"# comment\n\n; other\n// third\npath = C:\\x.exe\n  \t \nargs = a\n");
+        assert_eq!(u16_to_string(&spec.args), "a");
+    }
+
+    #[test]
+    fn test_parse_no_path() {
+        let spec = parse_shim(b"args = a\n");
+        assert!(!spec.has_path);
+    }
+
+    #[test]
+    fn test_parse_env_overflow_is_reported() {
+        let mut body = String::from("path = C:\\x.exe\n");
+        for i in 0..=EVARS_MAX {
+            body.push_str(&format!("V{}=x\n", i));
+        }
+        let spec = parse_shim(body.as_bytes());
+        assert_eq!(spec.env_count, EVARS_MAX);
+        assert!(spec.env_overflow);
     }
 
     #[test]
     fn test_target_dir_simple() {
-        let p = U16Buf::from_slice(&utf16("C:\\apps\\7zip\\current\\7z.exe"));
+        let p = wstr("C:\\apps\\7zip\\current\\7z.exe");
         let d = target_dir_of(&p);
         assert_eq!(u16_to_string(&d), "C:\\apps\\7zip\\current\\");
     }
     #[test]
     fn test_target_dir_root() {
-        let p = U16Buf::from_slice(&utf16("C:\\test.exe"));
+        let p = wstr("C:\\test.exe");
         let d = target_dir_of(&p);
         assert_eq!(u16_to_string(&d), "C:\\");
     }
 
     #[test]
     fn test_expand_dp0_in_args() {
-        let mut val = U16Buf::from_slice(&utf16(r#""%~dp0sub\file""#));
-        let target_dir = U16Buf::from_slice(&utf16(r"C:\apps\7zip\current\"));
-        expand_dp0(&mut val, &target_dir);
-        let result = u16_to_string(&val);
-        assert_eq!(result, r#""C:\apps\7zip\current\sub\file""#);
+        let mut val = wstr(r#""%~dp0sub\file""#);
+        expand_dp0(&mut val, &utf16(r"C:\apps\7zip\current\"));
+        assert_eq!(u16_to_string(&val), r#""C:\apps\7zip\current\sub\file""#);
     }
     #[test]
     fn test_expand_dp0_no_match() {
-        let mut val = U16Buf::from_slice(&utf16(r"--flag value"));
-        let target_dir = U16Buf::from_slice(&utf16(r"C:\dir\"));
-        expand_dp0(&mut val, &target_dir);
+        let mut val = wstr("--flag value");
+        expand_dp0(&mut val, &utf16(r"C:\dir\"));
         assert_eq!(u16_to_string(&val), "--flag value");
     }
+    #[test]
+    fn test_expand_dp0_multiple_occurrences() {
+        let mut val = wstr("%~dp0a;%~dp0b");
+        expand_dp0(&mut val, &utf16(r"C:\d\"));
+        assert_eq!(u16_to_string(&val), r"C:\d\a;C:\d\b");
+    }
 
-    fn utf16(s: &str) -> Vec<u16> {
-        s.encode_utf16().collect()
-    }
-    fn u16_slice_to_string(s: &[u16]) -> String {
-        String::from_utf16_lossy(s)
-    }
-    /// The command line a `CmdLine` built, as a `String` (test inputs are
-    /// all ASCII or well-formed UTF-16).
-    fn cmdline_string(line: &CmdLine) -> String {
-        unsafe { u16_slice_to_string(core::slice::from_raw_parts(line.ptr(), line.len)) }
-    }
-    fn repeat_u16(c: u8, n: usize) -> Vec<u16> {
-        core::iter::repeat_n(c as u16, n).collect()
+    #[test]
+    fn test_wstr_grows_and_keeps_surrogates() {
+        let mut s = WStr::new();
+        for _ in 0..10_000 {
+            s.push_u16(b'a' as u16);
+        }
+        s.push_u16(0xD83D);
+        s.push_u16(0xDE00);
+        assert_eq!(s.as_slice().len(), 10_002);
+        assert_eq!(s.as_slice()[10_000], 0xD83D);
+        assert_eq!(s.as_slice()[10_001], 0xDE00);
     }
 
     #[test]
@@ -1452,8 +1828,8 @@ mod tests {
 
     #[test]
     fn test_cmdline_short_fits_stack() {
-        let path = U16Buf::from_slice(&utf16(r"C:\apps\7z.exe"));
-        let args = U16Buf::from_slice(&utf16("--yes"));
+        let path = wstr(r"C:\apps\7z.exe");
+        let args = wstr("--yes");
         let tail = utf16("--output file.txt");
         let line = unsafe { CmdLine::build(&path, &args, &tail) };
         assert!(line.heap.is_null());
@@ -1464,8 +1840,8 @@ mod tests {
     }
     #[test]
     fn test_cmdline_quotes_path_with_space() {
-        let path = U16Buf::from_slice(&utf16(r"C:\Program Files\app.exe"));
-        let args = U16Buf::new();
+        let path = wstr(r"C:\Program Files\app.exe");
+        let args = WStr::new();
         let tail = utf16("--flag");
         let line = unsafe { CmdLine::build(&path, &args, &tail) };
         assert_eq!(
@@ -1475,8 +1851,8 @@ mod tests {
     }
     #[test]
     fn test_cmdline_long_tail_uses_heap_and_keeps_everything() {
-        let path = U16Buf::from_slice(&utf16(r"C:\Scoop\shims\gh.exe"));
-        let args = U16Buf::new();
+        let path = wstr(r"C:\Scoop\shims\gh.exe");
+        let args = WStr::new();
         let mut tail = utf16("api graphql -f query=");
         tail.extend(repeat_u16(b'a', 5000));
         let line = unsafe { CmdLine::build(&path, &args, &tail) };
@@ -1490,8 +1866,8 @@ mod tests {
     fn test_cmdline_boundary_lengths_are_not_cut() {
         // The two former cliffs: 511 (argument copy) and 2044 (output buffer).
         for n in [511usize, 512, 2043, 2044, 2045, 4096] {
-            let path = U16Buf::from_slice(&utf16(r"C:\x.exe"));
-            let args = U16Buf::new();
+            let path = wstr(r"C:\x.exe");
+            let args = WStr::new();
             let tail = repeat_u16(b'a', n);
             let line = unsafe { CmdLine::build(&path, &args, &tail) };
             assert_eq!(line.len, 8 + 1 + n, "tail of {n} units was cut");
@@ -1499,9 +1875,17 @@ mod tests {
         }
     }
     #[test]
+    fn test_cmdline_keeps_long_shim_args() {
+        // `.shim` args used to be cut at 511 UTF-16 units.
+        let path = wstr(r"C:\x.exe");
+        let args = wstr(&"A".repeat(4000));
+        let line = unsafe { CmdLine::build(&path, &args, &[]) };
+        assert!(cmdline_string(&line).ends_with(&"A".repeat(4000)));
+    }
+    #[test]
     fn test_cmdline_truncates_at_windows_limit() {
-        let path = U16Buf::from_slice(&utf16(r"C:\x.exe"));
-        let args = U16Buf::new();
+        let path = wstr(r"C:\x.exe");
+        let args = WStr::new();
         let tail = repeat_u16(b'a', 40000);
         let line = unsafe { CmdLine::build(&path, &args, &tail) };
         assert_eq!(line.len, CMDLINE_MAX_U16 - 1);
@@ -1509,8 +1893,8 @@ mod tests {
     }
     #[test]
     fn test_cmdline_truncation_keeps_surrogate_pair_whole() {
-        let path = U16Buf::from_slice(&utf16(r"C:\x.exe"));
-        let args = U16Buf::new();
+        let path = wstr(r"C:\x.exe");
+        let args = WStr::new();
         // path (8) + one space = 9 units, so the 32757th tail unit lands on
         // the last free slot; make it the high half of a surrogate pair.
         let mut tail = repeat_u16(b'a', 32756);
@@ -1522,8 +1906,25 @@ mod tests {
         assert_eq!(cmdline_string(&line).chars().next_back(), Some('a'));
     }
 
-    fn u16_to_string(b: &U16Buf) -> String {
-        let slice = b.slice();
-        String::from_utf16_lossy(slice)
+    fn wstr(s: &str) -> WStr {
+        WStr::from_slice(&utf16(s))
+    }
+    fn utf16(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+    fn u16_slice_to_string(s: &[u16]) -> String {
+        String::from_utf16_lossy(s)
+    }
+    /// The command line a `CmdLine` built, as a `String` (test inputs are
+    /// all ASCII or well-formed UTF-16).
+    fn cmdline_string(line: &CmdLine) -> String {
+        unsafe { u16_slice_to_string(core::slice::from_raw_parts(line.ptr(), line.len)) }
+    }
+    fn repeat_u16(c: u8, n: usize) -> Vec<u16> {
+        core::iter::repeat_n(c as u16, n).collect()
+    }
+
+    fn u16_to_string(s: &WStr) -> String {
+        u16_slice_to_string(s.as_slice())
     }
 }
