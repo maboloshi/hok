@@ -116,6 +116,26 @@ and `env?:` only set it when absent, matching Scoop's develop shim.
 
 The shim waits for the child process to finish and forwards its exit code. If the shim fails internally, it exits with code 1.
 
+### Diagnostics
+
+Startup failures match Scoop's develop shim (0.6.1): the shim writes to stderr
+and exits 1. Platform errors include the Win32 code and the system text, and a
+failed launch prints the command it tried to run:
+
+- cannot open or read the `.shim` file —
+  `Shim: Cannot open shim file for read: '<path>' (error 2: ...).`
+- missing or empty `path` — `Shim: 'path' not found in shim file '<path>'.`
+- `path` beginning with a separator —
+  `Shim: 'path' must not begin with a separator in shim file '<path>'.`
+- launch failure —
+  `Shim: Could not create process with command '<cmd>' (error N: ...).`
+- elevation failure — `Shim: Unable to create elevated process (error N: ...).`
+
+A malformed line (no `=`, or an empty key) is fatal:
+`Shim: malformed line '<line>' in shim file '<path>': expected 'key = value'.`
+An invalid UTF-8 line or an empty `env:` / `env?:` / `env!:` name is reported
+and skipped; the target still starts.
+
 ## Features
 
 - **Two variants** — console shim for console targets (shell waits, interactive
@@ -132,6 +152,8 @@ The shim waits for the child process to finish and forwards its exit code. If th
 - **Data-sized buffers** — every `.shim` field, the `.shim` file, and the
   command line are sized to the data (process heap); nothing is silently cut at
   512 units or 4 KiB
+- **Scoop-parity diagnostics** — startup failures report the command and the
+  Win32 error; malformed lines are fatal, like Scoop's develop shim
 - **Full-length argument forwarding** — up to the Windows command-line limit
 
 ## Performance
@@ -153,11 +175,13 @@ The shim waits for the child process to finish and forwards its exit code. If th
 | C# shim 0.1.1 | 181.2 ms | +144.0 ms | 14.5 KB |
 | Scoop develop 0.6.1 (default) | 204.1 ms | +166.9 ms | 25.0 KB |
 
-hok-shim has the **smallest native binary** (13.5 KB vs 25 KB for Scoop's
-current template and 70–160 KB for the third-party shims) and is the **fastest
-native shim** in this harness. The ~167 ms fixed cost measured for Scoop's
-0.6.1 template has not been root-caused; it is visible for both `whoami.exe` and
-`cmd /c exit` targets, so it is shim-side, not target-side.
+The size column is from the measured (SH1) build; SH2 diagnostics grew the
+release binary to 17.0 KB. hok-shim still has the **smallest native binary**
+(17.0 KB vs 25 KB for Scoop's current template and 70–160 KB for the
+third-party shims) and is the **fastest native shim** in this harness. The
+~167 ms fixed cost measured for Scoop's 0.6.1 template has not been root-caused;
+it is visible for both `whoami.exe` and `cmd /c exit` targets, so it is
+shim-side, not target-side.
 
 Key optimization: `AttachConsole` for console targets avoids Windows allocating a new console (~400ms penalty) when a GUI-subsystem shim starts a console child.
 

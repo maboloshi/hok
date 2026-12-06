@@ -12,10 +12,13 @@ Updated: 2026-12-06
 
 1. **语义已对齐**：`.shim` 的字段集、上限、引号/展开/`%~dp0`、`env:` 前缀行为与 0.6.1 一致
    （§2 的 6 组探针逐字节相同）。hok-shim 之前的 511 单元 / 4096 字节截断是 hok 独有缺陷，已修。
-2. **体积与速度为 hok 优势**：13.5 KB、+28.6 ms（0.6.1 为 25.0 KB、+166.9 ms，见 §4/§5）。
-3. **仍是差距的是"外围面"**：启动失败/畸形行的诊断、能力声明（`Features:`）、
-   `scoop shim update|alter` 与模板包、架构模板矩阵（§6 的 G1–G3）。
-4. hok 独有扩展：`~\..\` 相对目标（历史 hok 元数据），0.6.1 只当普通相对路径处理。
+2. **体积与速度为 hok 优势**：17.0 KB、+28.6 ms（0.6.1 为 25.0 KB、+166.9 ms，见 §4/§5；
+   速度数据取自 SH1 的 13.5 KB 构建，SH2 诊断只增启动失败路径）。
+3. **诊断已对齐**（SH2）：启动失败打印命令 + Win32 错误码/系统文案并 exit 1；
+   畸形行 fatal，invalid UTF-8 行与空 `env:` 名警告后跳过；与官方 0.6.1 逐字节相同。
+4. **仍是差距的是"外围面"**：能力声明（`Features:`）、`scoop shim update|alter`
+   与模板包、架构模板矩阵（§6 的 G2/G3）。
+5. hok 独有扩展：`~\..\` 相对目标（历史 hok 元数据），0.6.1 只当普通相对路径处理。
 
 ## 1. 方法
 
@@ -39,8 +42,8 @@ Updated: 2026-12-06
 | `.shim` 字段大小上限 | 无 | ✅ 无（按数据分配进程堆） |
 | `.shim` 文件大小上限 | 无（50 KB 实测可读） | ✅ 无（整读） |
 | `key=value`（等号不带空格） | ✅ | ✅ |
-| 畸形行 | 报错并 exit 1（`Shim: malformed line …`） | ⚠️ 静默跳过（G1） |
-| 启动失败诊断 | 打印命令 + Win32 错误码，exit 1 | ⚠️ 静默 exit 1（G1） |
+| 畸形行 | 报错并 exit 1（`Shim: malformed line …`） | ✅ 相同（SH2） |
+| 启动失败诊断 | 打印命令 + Win32 错误码，exit 1 | ✅ 相同（SH2） |
 | 能力声明（PE VersionInfo `Features:`） | ✅（`scoop shim info -v` 依赖它） | ❌（G2） |
 | `scoop shim update` / `alter`、模板包、`shim` 配置、auto refresh | ✅ | ❌（G3） |
 | 架构模板 | x86 / x64 / arm64 | 仅构建宿主架构（G3 附带） |
@@ -58,8 +61,9 @@ Updated: 2026-12-06
 
 | 实现 | 字节 | 说明 |
 |---|---:|---|
-| **hok-shim（本次）** | **13 824** | 13.5 KB，console/GUI 各一份 |
-| hok-shim（对齐前） | 12 800 | 12.5 KB；本次 +1 KB 换取无上限字段 |
+| **hok-shim（SH2 诊断后，本次）** | **17 408** | 17.0 KB，console/GUI 各一份；+3.5 KB 换官方诊断 |
+| hok-shim（SH1） | 13 824 | 13.5 KB；+1 KB 换取无上限字段 |
+| hok-shim（对齐前） | 12 800 | 12.5 KB |
 | Scoop 0.6.1（x64） | 25 600 | 官方现役模板 |
 | scoopcs 1.1.0 | 9 728 | 更小，但需 .NET |
 | kiennq 3.1.2 | 136 192 | 官方旧 lane |
@@ -68,12 +72,12 @@ Updated: 2026-12-06
 
 ## 5. 速度
 
-中位数（ms），`whoami.exe`，80 轮交错：
+中位数（ms），`whoami.exe`，80 轮交错（SH1 的 13.5 KB 构建；SH2 只改诊断路径，未重测）：
 
 | 实现 | median | 相对 direct | 体积 |
 |---|---:|---:|---:|
 | Direct（无 shim） | 37.2 | — | — |
-| **hok-shim** | **65.8** | **+28.6** | 13.5 KB |
+| **hok-shim** | **65.8** | **+28.6** | 13.5 KB（SH1 构建） |
 | Zig shim | 68.0 | +30.8 | 71.5 KB |
 | Rust shim | 68.8 | +31.7 | 121 KB |
 | C++ shim | 70.6 | +33.4 | 158 KB |
@@ -91,7 +95,7 @@ Updated: 2026-12-06
 
 | ID | 差距 | 建议 |
 |---|---|---|
-| **G1（SH2）** | 诊断：启动失败只有 exit 1；畸形行被静默忽略 | 启动失败按官方格式打印命令 + Win32 错误；畸形行至少 stderr 警告（是否像官方一样 exit 1 需拍板——hok 目前更宽容） |
+| **G1（SH2）** | ~~诊断：启动失败只有 exit 1；畸形行被静默忽略~~ **已修** | 启动失败按官方格式打印命令 + Win32 错误并 exit 1；畸形行按官方 fatal；invalid UTF-8 / 空 `env:` 名警告后跳过。14 组探针与官方 0.6.1 逐字节相同 |
 | **G2（SH3）** | 能力声明：0.6.1 在 PE VersionInfo 写 `Features:`，`scoop shim info -v` 据此展示 body 版本/来源/能力 | hok-shim 写同样的 VersionInfo；`hok shim info` 展示 |
 | **G3（SH3）** | `scoop shim update` / `alter`、shim 模板包（`shim` 配置 + `shim_auto_refresh`）、x86/arm64 模板 | 新功能面，单独立案；先定"只补 update 还是整套模板包" |
 
@@ -104,7 +108,8 @@ $env:SCOOP_SHIMS = '<...>\Scoop\supporting\shims'
 python scripts/benchmark_shims.py
 ```
 
-字段探针在 `crates/hok-shim/tests/shim_fields.rs`（随 `cargo test -p hok-shim` 跑）。
+字段探针在 `crates/hok-shim/tests/shim_fields.rs`，诊断探针在
+`crates/hok-shim/tests/diagnostics.rs`（两者随 `cargo test -p hok-shim` 跑）。
 
 ## 8. 迁移影响（一次性行为变化）
 

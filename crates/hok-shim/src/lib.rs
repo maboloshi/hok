@@ -14,7 +14,10 @@
 //! - environment keys accept the `env:`, `env?:` (set only when absent) and
 //!   `env!:` (force) prefixes; a bare key behaves like `env:`;
 //! - no fixed field/file caps: strings and the `.shim` file are sized to the
-//!   data (process heap), the only ceiling is Windows' own limits.
+//!   data (process heap), the only ceiling is Windows' own limits;
+//! - diagnostics match the official shim: startup failures print the command
+//!   and Win32 error, malformed lines are fatal, and invalid UTF-8 / empty
+//!   `env:` names are reported and skipped.
 //!
 //! Reads `{exe}.shim` → finds target path → launches with CreateProcessW.
 //! Handles GUI detection, elevation, job object, Ctrl+C forwarding.
@@ -163,6 +166,7 @@ unsafe extern "system" {
     fn AttachConsole(dwProcessId: u32) -> i32;
     fn SetConsoleCtrlHandler(HandlerRoutine: isize, Add: i32) -> i32;
     fn GetStdHandle(nStdHandle: u32) -> isize;
+    fn GetFileType(hFile: isize) -> u32;
     fn WriteFile(
         hFile: isize,
         lpBuffer: *const u8,
@@ -170,7 +174,34 @@ unsafe extern "system" {
         lpNumberOfBytesWritten: *mut u32,
         lpOverlapped: *const u8,
     ) -> i32;
+    fn WriteConsoleW(
+        hConsoleOutput: isize,
+        lpBuffer: *const u16,
+        nNumberOfCharsToWrite: u32,
+        lpNumberOfCharsWritten: *mut u32,
+        lpReserved: *const u8,
+    ) -> i32;
+    fn WideCharToMultiByte(
+        CodePage: u32,
+        dwFlags: u32,
+        lpWideCharStr: *const u16,
+        cchWideChar: i32,
+        lpMultiByteStr: *mut u8,
+        cbMultiByte: i32,
+        lpDefaultChar: *const u8,
+        lpUsedDefaultChar: *mut i32,
+    ) -> i32;
+    fn FormatMessageW(
+        dwFlags: u32,
+        lpSource: *const u8,
+        dwMessageId: u32,
+        dwLanguageId: u32,
+        lpBuffer: *mut u16,
+        nSize: u32,
+        Arguments: *const u8,
+    ) -> u32;
     fn ResumeThread(hThread: isize) -> u32;
+    fn TerminateProcess(hProcess: isize, uExitCode: u32) -> i32;
     fn GetLastError() -> u32;
     fn GetProcessHeap() -> isize;
     fn HeapAlloc(hHeap: isize, dwFlags: u32, dwBytes: usize) -> *mut u8;
@@ -201,7 +232,15 @@ const OPEN_EXISTING: u32 = 3;
 const INVALID_HANDLE: isize = -1;
 const NULL_HANDLE: isize = 0;
 const ERROR_ELEVATION_REQUIRED: u32 = 740;
+const ERROR_INVALID_FUNCTION: u32 = 1;
+const ERROR_INVALID_HANDLE: u32 = 6;
+const ERROR_FILENAME_EXCED_RANGE: u32 = 206;
 const STD_ERROR_HANDLE: u32 = 0xFFFF_FFF4;
+const FILE_TYPE_CHAR: u32 = 2;
+const CP_UTF8: u32 = 65001;
+const FORMAT_MESSAGE_FROM_SYSTEM: u32 = 0x0000_1000;
+const FORMAT_MESSAGE_IGNORE_INSERTS: u32 = 0x0000_0200;
+const FORMAT_MESSAGE_MAX_WIDTH_MASK: u32 = 0x0000_00FF;
 const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
 const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
 const CREATE_SUSPENDED: u32 = 4;
@@ -420,6 +459,187 @@ pub unsafe fn write_stderr(msg: &[u8]) {
     }
 }
 
+/// Write a UTF-16 message to stderr.
+///
+/// A console receives `WriteConsoleW`, so the text does not depend on the
+/// console code page; a redirected handle receives UTF-8, like Scoop's develop
+/// shim. Conversion is segmented and never splits a surrogate pair, so the
+/// diagnostic is not truncated.
+unsafe fn write_stderr_wide(msg: &[u16]) {
+    unsafe {
+        let h = GetStdHandle(STD_ERROR_HANDLE);
+        if h == NULL_HANDLE || h == INVALID_HANDLE {
+            return;
+        }
+        if GetFileType(h) == FILE_TYPE_CHAR {
+            let mut written: u32 = 0;
+            WriteConsoleW(
+                h,
+                msg.as_ptr(),
+                msg.len() as u32,
+                &mut written,
+                core::ptr::null(),
+            );
+            return;
+        }
+
+        let mut utf8 = [0u8; 1024];
+        let chunk = utf8.len() / 4;
+        let mut off = 0usize;
+        while off < msg.len() {
+            let mut count = core::cmp::min(msg.len() - off, chunk);
+            // Never split a surrogate pair across segments: half of one
+            // converts to `?`.
+            if off + count < msg.len() && (0xD800..=0xDBFF).contains(&msg[off + count - 1]) {
+                count -= 1;
+            }
+            let cb = WideCharToMultiByte(
+                CP_UTF8,
+                0,
+                msg.as_ptr().add(off),
+                count as i32,
+                utf8.as_mut_ptr(),
+                utf8.len() as i32,
+                core::ptr::null(),
+                core::ptr::null_mut(),
+            );
+            if cb <= 0 {
+                return;
+            }
+            let mut written: u32 = 0;
+            WriteFile(h, utf8.as_ptr(), cb as u32, &mut written, core::ptr::null());
+            off += count;
+        }
+    }
+}
+
+/// Whitespace as the Scoop shim spec defines it (Unicode White_Space).
+fn is_ws(c: u16) -> bool {
+    c == b' ' as u16
+        || c == b'\t' as u16
+        || c == b'\n' as u16
+        || c == b'\r' as u16
+        || c == 0x0B
+        || c == 0x0C
+        || c == 0x0085
+        || c == 0x00A0
+        || c == 0x1680
+        || (0x2000..=0x200A).contains(&c)
+        || c == 0x2028
+        || c == 0x2029
+        || c == 0x202F
+        || c == 0x205F
+        || c == 0x3000
+}
+
+fn push_dec(out: &mut WStr, mut value: u32) {
+    let mut buf = [0u16; 10];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' as u16 + (value % 10) as u16;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    out.push_slice(&buf[i..]);
+}
+
+/// Append ` (error N: <system text>).\n` exactly like Scoop's develop shim.
+unsafe fn append_sys_error(out: &mut WStr, err: u32) {
+    unsafe {
+        out.push_utf8(b" (error ");
+        push_dec(out, err);
+        out.push_utf8(b": ");
+        let mut buf = [0u16; 256];
+        let n = FormatMessageW(
+            FORMAT_MESSAGE_FROM_SYSTEM
+                | FORMAT_MESSAGE_IGNORE_INSERTS
+                | FORMAT_MESSAGE_MAX_WIDTH_MASK,
+            core::ptr::null(),
+            err,
+            0,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            core::ptr::null(),
+        ) as usize;
+        if n != 0 {
+            let mut n = n.min(buf.len());
+            while n > 0 && is_ws(buf[n - 1]) {
+                n -= 1;
+            }
+            out.push_slice(&buf[..n]);
+        }
+        out.push_utf8(b").\n");
+    }
+}
+
+unsafe fn report_sys(prefix: &[u8], err: u32) {
+    unsafe {
+        let mut out = WStr::new();
+        out.push_utf8(prefix);
+        append_sys_error(&mut out, err);
+        write_stderr_wide(out.as_slice());
+    }
+}
+
+unsafe fn report_file_error(action: &[u8], file: &WStr, err: u32) {
+    unsafe {
+        let mut out = WStr::new();
+        out.push_utf8(b"Shim: ");
+        out.push_utf8(action);
+        out.push_utf8(b": '");
+        out.push_slice(file.as_slice());
+        out.push_utf8(b"'");
+        append_sys_error(&mut out, err);
+        write_stderr_wide(out.as_slice());
+    }
+}
+
+unsafe fn report_malformed(line: &[u8], file: &WStr) {
+    unsafe {
+        let mut out = WStr::new();
+        out.push_utf8(b"Shim: malformed line '");
+        out.push_utf8(line);
+        out.push_utf8(b"' in shim file '");
+        out.push_slice(file.as_slice());
+        out.push_utf8(b"': expected 'key = value'.\n");
+        write_stderr_wide(out.as_slice());
+    }
+}
+
+unsafe fn report_missing_path(file: &WStr) {
+    unsafe {
+        let mut out = WStr::new();
+        out.push_utf8(b"Shim: 'path' not found in shim file '");
+        out.push_slice(file.as_slice());
+        out.push_utf8(b"'.\n");
+        write_stderr_wide(out.as_slice());
+    }
+}
+
+unsafe fn report_separator_path(file: &WStr) {
+    unsafe {
+        let mut out = WStr::new();
+        out.push_utf8(b"Shim: 'path' must not begin with a separator in shim file '");
+        out.push_slice(file.as_slice());
+        out.push_utf8(b"'.\n");
+        write_stderr_wide(out.as_slice());
+    }
+}
+
+unsafe fn report_create_failure(cmdline: &CmdLine, err: u32) {
+    unsafe {
+        let mut out = WStr::new();
+        out.push_utf8(b"Shim: Could not create process with command '");
+        out.push_slice(cmdline.as_slice());
+        out.push_utf8(b"'");
+        append_sys_error(&mut out, err);
+        write_stderr_wide(out.as_slice());
+    }
+}
+
 unsafe fn u16_strlen(p: *const u16, max: usize) -> usize {
     unsafe {
         let mut i = 0;
@@ -496,8 +716,16 @@ pub(crate) fn is_known_field(key: &[u8]) -> bool {
 
 // ── .shim file I/O ────────────────────────────────────────────────────
 
+/// Why the `.shim` file could not be read.
+struct FileError {
+    err: u32,
+    /// `CreateFileW` failed (report "Cannot open"); otherwise `ReadFile` failed
+    /// (report "Cannot read").
+    opening: bool,
+}
+
 /// Read the whole `.shim` file into a heap buffer, growing as needed.
-unsafe fn read_file(path: &WStr) -> Option<Bytes> {
+unsafe fn read_file(path: &WStr) -> Result<Bytes, FileError> {
     unsafe {
         let h = CreateFileW(
             path.as_ptr(),
@@ -509,7 +737,10 @@ unsafe fn read_file(path: &WStr) -> Option<Bytes> {
             NULL_HANDLE,
         );
         if h == INVALID_HANDLE || h == NULL_HANDLE {
-            return None;
+            return Err(FileError {
+                err: GetLastError(),
+                opening: true,
+            });
         }
 
         let mut cap = 4096usize;
@@ -535,7 +766,13 @@ unsafe fn read_file(path: &WStr) -> Option<Bytes> {
             let mut read: u32 = 0;
             let ok = ReadFile(h, ptr.add(len), want, &mut read, core::ptr::null());
             if ok == 0 {
-                break;
+                let err = GetLastError();
+                HeapFree(GetProcessHeap(), 0, ptr);
+                CloseHandle(h);
+                return Err(FileError {
+                    err,
+                    opening: false,
+                });
             }
             if read == 0 {
                 break;
@@ -544,11 +781,9 @@ unsafe fn read_file(path: &WStr) -> Option<Bytes> {
         }
         CloseHandle(h);
 
-        if len == 0 {
-            HeapFree(GetProcessHeap(), 0, ptr);
-            return None;
-        }
-        Some(Bytes { ptr, len })
+        // An empty file is a successful read: it then fails as "no path",
+        // not as "cannot read".
+        Ok(Bytes { ptr, len })
     }
 }
 
@@ -586,32 +821,52 @@ fn trim_start(s: &[u8]) -> &[u8] {
     &s[a..]
 }
 
-/// Split one line into `(key, value)`.
+fn trim_trailing(s: &[u8]) -> &[u8] {
+    let mut b = s.len();
+    while b > 0 && (s[b - 1] == b' ' || s[b - 1] == b'\t' || s[b - 1] == b'\r') {
+        b -= 1;
+    }
+    &s[..b]
+}
+
+/// Classification of one `.shim` line, mirroring Scoop's develop shim.
+pub(crate) enum Line<'a> {
+    /// Blank, or a `#` / `;` / `//` comment.
+    Blank,
+    /// A `key = value` field with a non-empty key.
+    Field(&'a [u8], &'a [u8]),
+    /// No `=`, or an empty key (`= value`): fatal.
+    Malformed,
+}
+
+/// Classify one line into blank/comment, field, or malformed.
 ///
 /// The value keeps everything after the first `=` (only leading whitespace is
 /// trimmed), so `path=C:\x` — no spaces around `=` — is accepted like Scoop's
 /// develop shim does, and quotes stay part of the value for the caller to
-/// interpret. Comments (`#`, `;`, `//`) and blank lines yield `None`.
-pub(crate) fn split_key_value(line: &[u8]) -> Option<(&[u8], &[u8])> {
+/// interpret.
+pub(crate) fn classify_line(line: &[u8]) -> Line<'_> {
     let trimmed = trim_spaces(line);
     if trimmed.is_empty() {
-        return None;
+        return Line::Blank;
     }
     // Comments: # ; //
     if trimmed[0] == b'#' || trimmed[0] == b';' {
-        return None;
+        return Line::Blank;
     }
     if trimmed.len() >= 2 && trimmed[0] == b'/' && trimmed[1] == b'/' {
-        return None;
+        return Line::Blank;
     }
 
-    let eq_pos = trimmed.iter().position(|&c| c == b'=')?;
+    let Some(eq_pos) = trimmed.iter().position(|&c| c == b'=') else {
+        return Line::Malformed;
+    };
     let key = trim_spaces(&trimmed[..eq_pos]);
     if key.is_empty() {
-        return None;
+        return Line::Malformed;
     }
     let value = trim_start(&trimmed[eq_pos + 1..]);
-    Some((key, value))
+    Line::Field(key, value)
 }
 
 /// Drop one pair of surrounding double quotes, like Scoop's develop shim does
@@ -693,21 +948,39 @@ fn strip_bom(content: &[u8]) -> &[u8] {
     }
 }
 
+/// The first malformed line in a `.shim` file: fatal, like Scoop's develop shim.
+#[derive(Debug)]
+pub(crate) struct MalformedLine<'a> {
+    pub(crate) line: &'a [u8],
+}
+
 /// Parse `.shim` content the way Scoop's develop shim does.
 ///
 /// - `args` lines accumulate in order, separated by one space; the value is
 ///   command-line text (quotes are kept);
 /// - `path` / `cwd` / env values drop one surrounding quote pair;
 /// - `cwd`/`workdir` and `elevate`/`runas` are aliases;
-/// - any other key is an environment override (with the `env:` prefixes).
-fn parse_shim(content: &[u8]) -> Spec {
+/// - any other key is an environment override (with the `env:` prefixes);
+/// - malformed lines are fatal; invalid UTF-8 and empty env names are reported
+///   and skipped (non-fatal), matching the official shim.
+fn parse_shim(content: &[u8]) -> Result<Spec, MalformedLine<'_>> {
     let mut spec = Spec::new();
     let content = strip_bom(content);
     let mut offset = 0usize;
     while let Some((line, next)) = next_line(content, offset) {
         offset = next;
-        let Some((key, value)) = split_key_value(line) else {
+        if core::str::from_utf8(line).is_err() {
+            unsafe { write_stderr(b"Shim: invalid UTF-8 line in shim file\n") };
             continue;
+        }
+        let (key, value) = match classify_line(line) {
+            Line::Blank => continue,
+            Line::Malformed => {
+                return Err(MalformedLine {
+                    line: trim_trailing(line),
+                });
+            }
+            Line::Field(key, value) => (key, value),
         };
         if u16_ieq(key, b"path") {
             spec.path.set_from_utf8(unquote(value));
@@ -725,6 +998,15 @@ fn parse_shim(content: &[u8]) -> Spec {
         } else {
             let (name, force) = split_env_key(key);
             if name.is_empty() {
+                unsafe {
+                    if force {
+                        write_stderr(b"Shim: empty variable name after 'env!:' in shim file\n");
+                    } else {
+                        write_stderr(
+                            b"Shim: empty variable name after 'env:' or 'env?:' in shim file\n",
+                        );
+                    }
+                }
                 continue;
             }
             if spec.env_count < EVARS_MAX {
@@ -738,7 +1020,7 @@ fn parse_shim(content: &[u8]) -> Spec {
             }
         }
     }
-    spec
+    Ok(spec)
 }
 
 // ── Env var expansion ────────────────────────────────────────────────
@@ -800,24 +1082,24 @@ pub(crate) fn expand_dp0(val: &mut WStr, dir: &[u16]) {
 
 /// The shim's own module path, sized by asking again when the buffer is too
 /// small (no 511-unit cap on the shim location itself).
-unsafe fn module_path() -> WStr {
+unsafe fn module_path() -> Result<WStr, u32> {
     unsafe {
         let mut cap = 512usize;
         loop {
             let mut buf = WStr::with_capacity(cap);
             let len = GetModuleFileNameW(NULL_HANDLE, buf.mut_ptr(), cap as u32);
             if len == 0 {
-                return WStr::new();
+                return Err(GetLastError());
             }
             if (len as usize) < cap {
                 buf.set_len(len as usize);
-                return buf;
+                return Ok(buf);
             }
             cap = cap.saturating_mul(2);
             // Windows caps a module path at 32767 units; stop well past it
             // rather than growing without bound on a broken API reply.
             if cap > 65_536 {
-                return WStr::new();
+                return Err(ERROR_FILENAME_EXCED_RANGE);
             }
         }
     }
@@ -1165,6 +1447,12 @@ impl CmdLine {
         }
     }
 
+    /// The assembled command line, without the terminating NUL, for diagnostics.
+    fn as_slice(&self) -> &[u16] {
+        // SAFETY: `ptr()` points at `len` initialized UTF-16 units.
+        unsafe { core::slice::from_raw_parts(self.ptr(), self.len) }
+    }
+
     fn mut_ptr(&mut self) -> *mut u16 {
         if self.heap.is_null() {
             self.stack.as_mut_ptr()
@@ -1188,16 +1476,26 @@ impl Drop for CmdLine {
 
 // ── Process creation ──────────────────────────────────────────────────
 
+/// Outcome of the first launch attempt.
+enum Spawned {
+    /// The child is running (and resumed).
+    Process(isize),
+    /// The target requires elevation; retry through `ShellExecuteExW`.
+    Elevate,
+    /// Creation or resume failed; the diagnostic was already written.
+    Failed,
+}
+
 unsafe fn spawn(
     path: &WStr,
     args: &WStr,
     user_tail: &[u16],
     cwd: &WStr,
     elevate_req: bool,
-) -> (isize, bool) {
+) -> Spawned {
     unsafe {
         if elevate_req {
-            return (NULL_HANDLE, true);
+            return Spawned::Elevate;
         }
 
         let mut cmdline = CmdLine::build(path, args, user_tail);
@@ -1228,15 +1526,27 @@ unsafe fn spawn(
         if r != 0 {
             let proc_h = *(pi.as_ptr() as *const isize);
             let thread_h = *(pi.as_ptr() as *const isize).add(1);
-            ResumeThread(thread_h);
-            return (proc_h, false);
+            // A failed resume leaves the child suspended while the shim waits
+            // on it forever, so report it and terminate the child.
+            if ResumeThread(thread_h) == u32::MAX {
+                let err = GetLastError();
+                report_sys(b"Shim: Could not resume suspended process", err);
+                TerminateProcess(proc_h, 1);
+                CloseHandle(thread_h);
+                CloseHandle(proc_h);
+                return Spawned::Failed;
+            }
+            CloseHandle(thread_h);
+            return Spawned::Process(proc_h);
         }
 
-        if GetLastError() == ERROR_ELEVATION_REQUIRED {
-            return (NULL_HANDLE, true);
+        let err = GetLastError();
+        if err == ERROR_ELEVATION_REQUIRED {
+            return Spawned::Elevate;
         }
 
-        (NULL_HANDLE, false)
+        report_create_failure(&cmdline, err);
+        Spawned::Failed
     }
 }
 
@@ -1303,11 +1613,25 @@ unsafe fn do_elevate(path: &WStr, args: &WStr, user_tail: &[u16], cwd: &WStr) ->
         };
 
         if ShellExecuteExW(&mut sei as *mut _ as *mut u8) == 0 {
+            // On failure `hInstApp` holds an SE_ERR_* value (<= 32); otherwise
+            // use GetLastError, and 0 means the call could not say why.
+            let mut err = sei.hInstApp as u32;
+            if err > 32 {
+                err = GetLastError();
+            }
+            if err == 0 {
+                err = ERROR_INVALID_FUNCTION;
+            }
+            report_sys(b"Shim: Unable to create elevated process", err);
             return 1;
         }
 
         let proc_h = sei.hProcess;
         if proc_h == NULL_HANDLE || proc_h == INVALID_HANDLE {
+            report_sys(
+                b"Shim: Unable to create elevated process",
+                ERROR_INVALID_HANDLE,
+            );
             return 1;
         }
 
@@ -1339,28 +1663,48 @@ pub unsafe fn entry() -> i32 {
         // Swallow Ctrl+C — the child inherits the console and handles it
         SetConsoleCtrlHandler(ignore_ctrl_c as *const () as isize, 1);
 
-        // ── Parse .shim file ───────────────────────────────────────────
-        let module = module_path();
-        if module.is_empty() {
-            write_stderr(b"shim: cannot determine the shim path\n");
-            return 1;
-        }
+        // ── Locate, read and parse the .shim file ──────────────────────
+        let module = match module_path() {
+            Ok(module) => module,
+            Err(err) => {
+                report_sys(
+                    b"Shim: The filename of the program could not be determined",
+                    err,
+                );
+                return 1;
+            }
+        };
         let shim_dir = shim_dir_of(&module);
         let exe_stem = exe_stem_of(&module);
         let shim_path = join_shim_path(&shim_dir, &exe_stem);
 
-        let Some(content) = read_file(&shim_path) else {
-            write_stderr(b"shim: cannot read .shim file\n");
-            return 1;
+        let content = match read_file(&shim_path) {
+            Ok(content) => content,
+            Err(err) => {
+                let action: &[u8] = if err.opening {
+                    b"Cannot open shim file for read"
+                } else {
+                    b"Cannot read shim file"
+                };
+                report_file_error(action, &shim_path, err.err);
+                return 1;
+            }
         };
-        let spec = parse_shim(content.as_slice());
+        let spec = match parse_shim(content.as_slice()) {
+            Ok(spec) => spec,
+            Err(bad) => {
+                report_malformed(bad.line, &shim_path);
+                return 1;
+            }
+        };
         drop(content);
 
         if spec.env_overflow {
             write_stderr(b"shim: too many environment overrides; only the first 64 are applied\n");
         }
-        if !spec.has_path {
-            write_stderr(b"shim: no 'path' in .shim file\n");
+        // An empty `path` is equivalent to a missing one (official semantics).
+        if !spec.has_path || spec.path.is_empty() {
+            report_missing_path(&shim_path);
             return 1;
         }
 
@@ -1368,6 +1712,11 @@ pub unsafe fn entry() -> i32 {
         // is resolved to an absolute path.
         let mut path_exp = expand_env(&spec.path);
         expand_dp0(&mut path_exp, shim_dir.as_slice());
+        let first = path_exp.as_slice().first().copied();
+        if first == Some(b'\\' as u16) || first == Some(b'/' as u16) {
+            report_separator_path(&shim_path);
+            return 1;
+        }
         let resolved = resolve_target(&path_exp, &shim_dir);
         let target_dir = target_dir_of(&resolved);
 
@@ -1430,14 +1779,13 @@ pub unsafe fn entry() -> i32 {
         let job = create_job();
 
         // ── Launch ─────────────────────────────────────────────────
-        let (proc_h, needs_elevate) =
-            spawn(&resolved, &args_exp, user_tail, &cwd_exp, spec.elevate);
-        if needs_elevate {
-            return do_elevate(&resolved, &args_exp, user_tail, &cwd_exp) as i32;
-        }
-        if proc_h == NULL_HANDLE {
-            return 1;
-        }
+        let proc_h = match spawn(&resolved, &args_exp, user_tail, &cwd_exp, spec.elevate) {
+            Spawned::Process(proc_h) => proc_h,
+            Spawned::Elevate => {
+                return do_elevate(&resolved, &args_exp, user_tail, &cwd_exp) as i32;
+            }
+            Spawned::Failed => return 1,
+        };
 
         if job != NULL_HANDLE {
             AssignProcessToJobObject(job, proc_h);
@@ -1585,16 +1933,23 @@ mod tests {
         assert!(next_line(b"", 0).is_none());
     }
 
+    fn field(line: &[u8]) -> Option<(&[u8], &[u8])> {
+        match classify_line(line) {
+            Line::Field(key, value) => Some((key, value)),
+            _ => None,
+        }
+    }
+
     #[test]
     fn test_split_path() {
-        let (k, v) = split_key_value(b"path = C:\\test.exe").unwrap();
+        let (k, v) = field(b"path = C:\\test.exe").unwrap();
         assert_eq!(k, b"path");
         assert_eq!(v, b"C:\\test.exe");
     }
     #[test]
     fn test_split_no_spaces() {
         // Scoop's develop shim accepts `path=...` without the spaces too.
-        let (k, v) = split_key_value(b"path=C:\\test.exe").unwrap();
+        let (k, v) = field(b"path=C:\\test.exe").unwrap();
         assert_eq!(k, b"path");
         assert_eq!(v, b"C:\\test.exe");
     }
@@ -1602,7 +1957,7 @@ mod tests {
     fn test_split_quoted_value_is_kept() {
         // `args` needs the quotes (command-line syntax); unquoting is the
         // caller's job for the fields that take a plain value.
-        let (k, v) = split_key_value(b"path = \"C:\\Program Files\\app.exe\"").unwrap();
+        let (k, v) = field(b"path = \"C:\\Program Files\\app.exe\"").unwrap();
         assert_eq!(k, b"path");
         assert_eq!(v, b"\"C:\\Program Files\\app.exe\"");
     }
@@ -1615,37 +1970,37 @@ mod tests {
     }
     #[test]
     fn test_split_args_value_keeps_quotes() {
-        let (k, v) = split_key_value(b"args = \"--flag value\"").unwrap();
+        let (k, v) = field(b"args = \"--flag value\"").unwrap();
         assert_eq!(k, b"args");
         assert_eq!(v, b"\"--flag value\"");
     }
     #[test]
     fn test_split_comment_hash() {
-        assert!(split_key_value(b"# this is a comment").is_none());
+        assert!(matches!(classify_line(b"# this is a comment"), Line::Blank));
     }
     #[test]
     fn test_split_comment_semicolon() {
-        assert!(split_key_value(b"; comment").is_none());
+        assert!(matches!(classify_line(b"; comment"), Line::Blank));
     }
     #[test]
     fn test_split_comment_slash() {
-        assert!(split_key_value(b"// comment").is_none());
+        assert!(matches!(classify_line(b"// comment"), Line::Blank));
     }
     #[test]
     fn test_split_empty() {
-        assert!(split_key_value(b"  ").is_none());
+        assert!(matches!(classify_line(b"  "), Line::Blank));
     }
     #[test]
     fn test_split_no_equals() {
-        assert!(split_key_value(b"invalid").is_none());
+        assert!(matches!(classify_line(b"invalid"), Line::Malformed));
     }
     #[test]
     fn test_split_empty_key() {
-        assert!(split_key_value(b" = value").is_none());
+        assert!(matches!(classify_line(b" = value"), Line::Malformed));
     }
     #[test]
     fn test_split_extra_spaces() {
-        let (k, v) = split_key_value(b"  path  =  \"value\"  ").unwrap();
+        let (k, v) = field(b"  path  =  \"value\"  ").unwrap();
         assert_eq!(k, b"path");
         assert_eq!(v, b"\"value\"");
     }
@@ -1662,7 +2017,7 @@ mod tests {
 
     #[test]
     fn test_parse_path_and_args() {
-        let spec = parse_shim(b"path = C:\\x.exe\r\nargs = --verbose --all\r\n");
+        let spec = parse_shim(b"path = C:\\x.exe\r\nargs = --verbose --all\r\n").unwrap();
         assert!(spec.has_path);
         assert_eq!(u16_to_string(&spec.path), "C:\\x.exe");
         assert_eq!(u16_to_string(&spec.args), "--verbose --all");
@@ -1670,38 +2025,38 @@ mod tests {
 
     #[test]
     fn test_parse_path_without_spaces() {
-        let spec = parse_shim(b"path=C:\\x.exe\n");
+        let spec = parse_shim(b"path=C:\\x.exe\n").unwrap();
         assert!(spec.has_path);
         assert_eq!(u16_to_string(&spec.path), "C:\\x.exe");
     }
 
     #[test]
     fn test_parse_args_lines_accumulate() {
-        let spec = parse_shim(b"path = C:\\x.exe\nargs = one\nargs = two\n");
+        let spec = parse_shim(b"path = C:\\x.exe\nargs = one\nargs = two\n").unwrap();
         assert_eq!(u16_to_string(&spec.args), "one two");
     }
 
     #[test]
     fn test_parse_args_quotes_are_syntax() {
-        let spec = parse_shim(b"path = C:\\x.exe\nargs = \"a b\" c\n");
+        let spec = parse_shim(b"path = C:\\x.exe\nargs = \"a b\" c\n").unwrap();
         assert_eq!(u16_to_string(&spec.args), "\"a b\" c");
     }
 
     #[test]
     fn test_parse_args_empty_quoted() {
-        let spec = parse_shim(b"path = C:\\x.exe\nargs = \"\"\n");
+        let spec = parse_shim(b"path = C:\\x.exe\nargs = \"\"\n").unwrap();
         assert_eq!(u16_to_string(&spec.args), "\"\"");
     }
 
     #[test]
     fn test_parse_backslash_continues_args_verbatim() {
-        let spec = parse_shim(b"path = C:\\x.exe\nargs = a b\nargs = c d\n");
+        let spec = parse_shim(b"path = C:\\x.exe\nargs = a b\nargs = c d\n").unwrap();
         assert_eq!(u16_to_string(&spec.args), "a b c d");
     }
 
     #[test]
     fn test_parse_cwd_and_elevate() {
-        let spec = parse_shim(b"path = C:\\x.exe\ncwd = \"C:\\Windows\"\nelevate = yes\n");
+        let spec = parse_shim(b"path = C:\\x.exe\ncwd = \"C:\\Windows\"\nelevate = yes\n").unwrap();
         assert_eq!(u16_to_string(&spec.cwd), "C:\\Windows");
         assert!(spec.elevate);
     }
@@ -1709,7 +2064,8 @@ mod tests {
     #[test]
     fn test_parse_env_prefixes_and_forcing() {
         let spec =
-            parse_shim(b"path = C:\\x.exe\nA = one\nenv:B = two\nenv?:C = three\nenv!:D = four\n");
+            parse_shim(b"path = C:\\x.exe\nA = one\nenv:B = two\nenv?:C = three\nenv!:D = four\n")
+                .unwrap();
         assert_eq!(spec.env_count, 4);
         assert!(!spec.env[0].force);
         assert!(!spec.env[1].force);
@@ -1724,13 +2080,13 @@ mod tests {
 
     #[test]
     fn test_parse_env_value_unquoted() {
-        let spec = parse_shim(b"path = C:\\x.exe\nenv:A = \"a b\"\n");
+        let spec = parse_shim(b"path = C:\\x.exe\nenv:A = \"a b\"\n").unwrap();
         assert_eq!(u16_to_string(&spec.env[0].value), "a b");
     }
 
     #[test]
     fn test_parse_utf8_bom_and_crlf() {
-        let spec = parse_shim(b"\xEF\xBB\xBFpath = C:\\x.exe\r\nargs = q\r\n");
+        let spec = parse_shim(b"\xEF\xBB\xBFpath = C:\\x.exe\r\nargs = q\r\n").unwrap();
         assert!(spec.has_path);
         assert_eq!(u16_to_string(&spec.path), "C:\\x.exe");
     }
@@ -1738,14 +2094,43 @@ mod tests {
     #[test]
     fn test_parse_comments_and_blank_lines() {
         let spec =
-            parse_shim(b"# comment\n\n; other\n// third\npath = C:\\x.exe\n  \t \nargs = a\n");
+            parse_shim(b"# comment\n\n; other\n// third\npath = C:\\x.exe\n  \t \nargs = a\n")
+                .unwrap();
         assert_eq!(u16_to_string(&spec.args), "a");
     }
 
     #[test]
     fn test_parse_no_path() {
-        let spec = parse_shim(b"args = a\n");
+        let spec = parse_shim(b"args = a\n").unwrap();
         assert!(!spec.has_path);
+    }
+
+    #[test]
+    fn test_parse_malformed_line_is_fatal() {
+        let bad = parse_shim(b"path = C:\\x.exe\nthis line is broken\nargs = never\n")
+            .err()
+            .expect("a malformed line must be reported");
+        assert_eq!(bad.line, b"this line is broken");
+    }
+
+    #[test]
+    fn test_parse_empty_key_is_malformed() {
+        let bad = parse_shim(b"path = C:\\x.exe\n= value\n")
+            .err()
+            .expect("an empty key must be reported");
+        assert_eq!(bad.line, b"= value");
+    }
+
+    #[test]
+    fn test_parse_invalid_utf8_line_is_skipped() {
+        let spec = parse_shim(b"path = C:\\x.exe\n\xFF\nargs = a\n").unwrap();
+        assert_eq!(u16_to_string(&spec.args), "a");
+    }
+
+    #[test]
+    fn test_parse_empty_env_name_is_skipped() {
+        let spec = parse_shim(b"path = C:\\x.exe\nenv: = x\nenv!: = y\n").unwrap();
+        assert_eq!(spec.env_count, 0);
     }
 
     #[test]
@@ -1754,7 +2139,7 @@ mod tests {
         for i in 0..=EVARS_MAX {
             body.push_str(&format!("V{}=x\n", i));
         }
-        let spec = parse_shim(body.as_bytes());
+        let spec = parse_shim(body.as_bytes()).unwrap();
         assert_eq!(spec.env_count, EVARS_MAX);
         assert!(spec.env_overflow);
     }
