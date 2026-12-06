@@ -620,6 +620,393 @@ pub fn shim_info(session: &Session, shim_path: &Path) -> ShimInfo {
     }
 }
 
+// ─── `.shim` metadata & `shim info` details ─────────────────────────────────
+
+/// A parsed `.shim` metadata file, mirroring Scoop's `Read-ShimFile`
+/// (`lib/shim.ps1`): repeated `args` lines accumulate, the last `path` wins,
+/// and malformed content is recorded as a diagnostic instead of failing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShimFile {
+    /// Target executable path, quotes included as written.
+    pub path: Option<String>,
+    pub args: Vec<String>,
+    pub cwd: Option<String>,
+    pub elevate: bool,
+    /// `(prefix, name, value)` in file order; `prefix` is `""`, `env:`,
+    /// `env?:` or `env!:`.
+    pub env: Vec<(String, String, String)>,
+    /// `line N: message` — the shape Scoop renders as `Diagnostics`.
+    pub diagnostics: Vec<String>,
+}
+
+/// Parse a `.shim` metadata file the way Scoop's `Read-ShimFile` does.
+///
+/// Missing/unreadable files parse as an empty [`ShimFile`]; callers decide
+/// whether that is an error. Invalid UTF-8 is replaced rather than rejected,
+/// because this path only feeds display, not execution.
+pub fn read_shim_file(path: &Path) -> ShimFile {
+    let Ok(bytes) = std::fs::read(path) else {
+        return ShimFile::default();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    parse_shim_text(&text)
+}
+
+fn parse_shim_text(text: &str) -> ShimFile {
+    let mut shim = ShimFile::default();
+    let mut path_line = 0;
+
+    for (index, raw) in text.lines().enumerate() {
+        let line_no = index + 1;
+        let line = raw.trim_end();
+        let trimmed = line.trim_start();
+        if trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || trimmed.starts_with(';')
+            || trimmed.starts_with("//")
+        {
+            continue;
+        }
+
+        // A key needs content before the first `=`; the value starts after it.
+        let Some(equals) = line.find('=').filter(|at| *at > 0) else {
+            shim.diagnostics
+                .push(format!("line {line_no}: line has no key"));
+            continue;
+        };
+        let key = line[..equals].trim();
+        if key.is_empty() {
+            shim.diagnostics
+                .push(format!("line {line_no}: line has no key"));
+            continue;
+        }
+        let value = line[equals + 1..].trim_start();
+
+        match key.to_lowercase().as_str() {
+            "path" => {
+                if shim.path.is_some() {
+                    shim.diagnostics
+                        .push(format!("line {path_line}: a later path replaces this one"));
+                }
+                path_line = line_no;
+                let unquoted = value.trim_matches('"');
+                if unquoted.starts_with(['\\', '/']) {
+                    shim.diagnostics
+                        .push(format!("line {line_no}: path must not start with a slash"));
+                }
+                shim.path = Some(value.to_owned());
+            }
+            "args" => shim.args.push(value.to_owned()),
+            "cwd" | "workdir" => shim.cwd = Some(value.to_owned()),
+            "elevate" | "runas" => {
+                shim.elevate = ["true", "1", "yes"]
+                    .iter()
+                    .any(|yes| value.eq_ignore_ascii_case(yes));
+            }
+            _ => {
+                // `env?:NAME` / `env!:NAME` / `env:NAME` / bare `NAME`.
+                let (prefix, name) = split_env_key(key);
+                if name.is_empty() {
+                    shim.diagnostics
+                        .push(format!("line {line_no}: {key} names no variable"));
+                    continue;
+                }
+                shim.env.push((prefix, name.to_owned(), value.to_owned()));
+            }
+        }
+    }
+
+    shim
+}
+
+/// Split an environment key into its prefix and variable name, following
+/// Scoop's `Split-ShimEnvKey` (`^env([?!]?):(.*)$`).
+///
+/// The prefix is normalized to lower case (`env:`, `env?:`, `env!:`), as
+/// Scoop's `Split-ShimEnvKey` hard-codes the `env` spelling.
+fn split_env_key(key: &str) -> (String, &str) {
+    let bytes = key.as_bytes();
+    if bytes.len() >= 3 && bytes[..3].eq_ignore_ascii_case(b"env") {
+        if bytes.len() >= 4 && bytes[3] == b':' {
+            return ("env:".to_owned(), &key[4..]);
+        }
+        if bytes.len() >= 5 && matches!(bytes[3], b'?' | b'!') && bytes[4] == b':' {
+            let prefix = if bytes[3] == b'?' { "env?:" } else { "env!:" };
+            return (prefix.to_owned(), &key[5..]);
+        }
+    }
+    // Bare key: `Name = value` is a default, like `env:Name`.
+    (String::new(), key)
+}
+
+/// The body declaration shown by `shim info -v`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BodyInfo {
+    /// `ProductVersion`, else `FileVersion`; `unknown` when the body declares
+    /// neither.
+    pub version: String,
+    /// Capability flags from the body's `Features:` comment.
+    pub features: Vec<String>,
+    /// `bundled` for hok's own template, the configured template package's
+    /// name, or `custom` for anything else.
+    pub origin: String,
+}
+
+/// Everything `hok shim info` renders for one shim.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShimDetails {
+    pub info: ShimInfo,
+    /// `Application` or `ExternalScript`, as Scoop's `Get-ShimInfo` labels it.
+    pub shim_type: String,
+    /// Resolved target (Scoop only re-resolves under `-v`).
+    pub target: Option<String>,
+    pub args: Option<String>,
+    pub cwd: Option<String>,
+    /// `None` for a `.ps1` script shim: upstream only reads elevation out of a
+    /// `.shim` metadata file, so the property is absent there.
+    pub elevate: Option<bool>,
+    pub env: Option<String>,
+    pub diagnostics: Option<String>,
+    /// Present only for a verbose inspection.
+    pub body: Option<BodyInfo>,
+}
+
+/// Build the full [`ShimDetails`] for one shim file.
+///
+/// `verbose` adds the body declaration and resolves `%~dp0` / `%ENV%` the way
+/// Scoop's `Get-ShimInfo -Detailed` does.
+pub fn shim_details(session: &Session, shim_path: &Path, verbose: bool) -> ShimDetails {
+    let info = shim_info(session, shim_path);
+    let is_script = shim_path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ps1"));
+    let shim_type = if is_script {
+        "ExternalScript"
+    } else {
+        "Application"
+    }
+    .to_owned();
+
+    let shim = if is_script {
+        ShimFile::default()
+    } else {
+        read_shim_file(shim_path)
+    };
+
+    // `.ps1` shims carry no metadata file, so the whole `if ($shim)` block —
+    // Target/Args/Cwd/Elevate/Env/Diagnostics — is absent, as upstream's does.
+    let mut target = shim.path.as_deref().map(strip_quotes);
+    let mut args = (!shim.args.is_empty()).then(|| shim.args.join(" "));
+    let mut cwd = shim.cwd.as_deref().map(strip_quotes);
+    let mut env = (!shim.env.is_empty()).then(|| {
+        shim.env
+            .iter()
+            .map(|(prefix, name, value)| format!("{prefix}{name} = {}", strip_quotes(value)))
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
+
+    // Upstream's `-Detailed` block lives inside `if ($shim)`, so a `.ps1` shim
+    // never reports a body.
+    let body = (verbose && !is_script).then(|| {
+        let body = body_info(&info.path);
+        // Scoop re-resolves the displayed values only when the body announces
+        // `expand` or `dp0`; older bodies leave the raw text alone.
+        if body.features.iter().any(|f| f == "expand" || f == "dp0") {
+            let target_dir = target.as_deref().and_then(|t| {
+                let resolved = resolve_shim_value(t, shim_path.parent(), &body.features);
+                target_dir_of(shim_path, &resolved)
+            });
+            if let Some(value) = shim.path.as_deref() {
+                target = Some(resolve_shim_value(
+                    value,
+                    shim_path.parent(),
+                    &body.features,
+                ));
+            }
+            if !shim.args.is_empty() {
+                args = Some(resolve_raw(
+                    &shim.args.join(" "),
+                    target_dir.as_deref(),
+                    &body.features,
+                ));
+            }
+            if let Some(value) = shim.cwd.as_deref() {
+                cwd = Some(resolve_shim_value(
+                    value,
+                    target_dir.as_deref(),
+                    &body.features,
+                ));
+            }
+            if !shim.env.is_empty() {
+                env = Some(
+                    shim.env
+                        .iter()
+                        .map(|(prefix, name, value)| {
+                            format!(
+                                "{prefix}{name} = {}",
+                                resolve_shim_value(value, target_dir.as_deref(), &body.features)
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+            }
+        }
+        body
+    });
+
+    ShimDetails {
+        info,
+        shim_type,
+        target,
+        args,
+        cwd,
+        elevate: (!is_script).then_some(shim.elevate),
+        env,
+        diagnostics: (!shim.diagnostics.is_empty()).then(|| shim.diagnostics.join("; ")),
+        body,
+    }
+}
+
+/// Read the body declaration for a shim's executable.
+fn body_info(exe: &Path) -> BodyInfo {
+    let info = internal::pe::version_info(exe).unwrap_or_default();
+    let features = info.features();
+    BodyInfo {
+        version: info.version().unwrap_or("unknown").to_owned(),
+        origin: body_origin(exe).to_owned(),
+        features,
+    }
+}
+
+/// Classify a shim body: hok's embedded templates, the configured template
+/// package, or a third-party replacement.
+fn body_origin(exe: &Path) -> &'static str {
+    let Some(hash) = internal::pe::body_hash(exe) else {
+        return "custom";
+    };
+    if hash == internal::pe::body_hash_bytes(HOK_SHIM_BYTES)
+        || hash == internal::pe::body_hash_bytes(HOK_SHIM_GUI_BYTES)
+    {
+        "bundled"
+    } else {
+        "custom"
+    }
+}
+
+/// Strip one surrounding pair of double quotes, like Scoop's
+/// `-replace '^"(.*)"$', '$1'`.
+fn strip_quotes(value: &str) -> String {
+    if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
+        value[1..value.len() - 1].to_owned()
+    } else {
+        value.to_owned()
+    }
+}
+
+/// Resolve a displayed value: `%~dp0` (when the body declares `dp0`) then
+/// `%ENV%` (when it declares `expand`).
+fn resolve_shim_value(value: &str, dp0_dir: Option<&Path>, features: &[String]) -> String {
+    let value = if features.iter().any(|f| f == "dp0") {
+        replace_dp0(value, dp0_dir)
+    } else {
+        value.to_owned()
+    };
+    let value = if features.iter().any(|f| f == "expand") {
+        expand_env(&value)
+    } else {
+        value
+    };
+    strip_quotes(&value)
+}
+
+/// Resolve a value with `%~dp0` only — Scoop's `-Raw` mode for `Args`, which
+/// deliberately keeps `%ENV%` unexpanded (it is command-line text).
+fn resolve_raw(value: &str, dp0_dir: Option<&Path>, features: &[String]) -> String {
+    if features.iter().any(|f| f == "dp0") {
+        replace_dp0(value, dp0_dir)
+    } else {
+        value.to_owned()
+    }
+}
+
+/// Replace `%~dp0` (case-insensitively) with the directory plus a trailing
+/// separator, as Scoop's `Resolve-ShimValue` does.
+fn replace_dp0(value: &str, dir: Option<&Path>) -> String {
+    let Some(dir) = dir else {
+        return value.to_owned();
+    };
+    let replacement = format!("{}\\", dir.to_string_lossy().trim_end_matches('\\'));
+    value
+        .to_ascii_lowercase()
+        .match_indices("%~dp0")
+        .map(|(at, _)| at)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .fold(value.to_owned(), |mut acc, at| {
+            acc.replace_range(at..at + "%~dp0".len(), &replacement);
+            acc
+        })
+}
+
+/// Expand `%NAME%` references; unknown names are preserved verbatim, matching
+/// `ExpandEnvironmentStringsW`.
+fn expand_env(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('%') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let name = &after[..end];
+        // `%%` is a literal pair, not a (empty) variable name.
+        if name.is_empty() {
+            out.push_str("%%");
+        } else if let Ok(found) = std::env::var(name) {
+            out.push_str(&found);
+        } else {
+            out.push_str(&rest[start..start + end + 2]);
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The directory `%~dp0` denotes for `args`/`cwd`/env: the target's parent.
+fn target_dir_of(shim_path: &Path, target: &str) -> Option<PathBuf> {
+    let is_rooted = Path::new(target).is_absolute()
+        || target.starts_with(['\\', '/'])
+        || target.as_bytes().get(1).is_some_and(|colon| *colon == b':');
+    let full = if is_rooted {
+        PathBuf::from(target)
+    } else {
+        shim_path.parent()?.join(target)
+    };
+    // `GetFullPath` resolves `.`/`..` lexically; do the same so the displayed
+    // directory matches what the shim would compute.
+    lexical_normalize(&full).parent().map(Path::to_path_buf)
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 /// Resolve the one shim file a `shim info`-style lookup should describe,
 /// mirroring upstream `Get-ShimPath` (`libexec/scoop-shim.ps1:83-90`): the
 /// `.shim` metadata file first, then a `.ps1` script shim. hok additionally
@@ -1769,5 +2156,216 @@ mod tests {
         let restored = std::fs::read_to_string(shims.join("shared.cmd")).unwrap();
         assert_eq!(restored, "backup", "backup must be restored");
         assert!(!shims.join("shared.cmd.otherpkg").exists());
+    }
+
+    // ─── `.shim` metadata parsing & `info` details ──────────────────────────
+
+    /// Field semantics mirror Scoop's `Read-ShimFile`: repeated `args`
+    /// accumulate, keys are case-insensitive, the `env:` prefixes keep their
+    /// meaning and a bare key is a default like `env:`.
+    #[test]
+    fn parse_shim_file_matches_scoop_field_semantics() {
+        let shim = parse_shim_text(
+            "path = \"C:\\apps\\foo\\foo.exe\"\r\n\
+             args = --flag\r\n\
+             args = \"two words\"\r\n\
+             CWD = sub\r\n\
+             elevate = YES\r\n\
+             env:FOO = default\r\n\
+             env?:BAR = when-absent\r\n\
+             env!:BAZ = forced\r\n\
+             BARE = bare\r\n",
+        );
+        assert_eq!(shim.path.as_deref(), Some("\"C:\\apps\\foo\\foo.exe\""));
+        assert_eq!(shim.args, ["--flag", "\"two words\""]);
+        assert_eq!(shim.cwd.as_deref(), Some("sub"));
+        assert!(shim.elevate);
+        assert_eq!(
+            shim.env,
+            [
+                ("env:".to_owned(), "FOO".to_owned(), "default".to_owned()),
+                (
+                    "env?:".to_owned(),
+                    "BAR".to_owned(),
+                    "when-absent".to_owned()
+                ),
+                ("env!:".to_owned(), "BAZ".to_owned(), "forced".to_owned()),
+                (String::new(), "BARE".to_owned(), "bare".to_owned()),
+            ]
+        );
+        assert!(shim.diagnostics.is_empty());
+    }
+
+    /// Malformed lines and suspicious values are diagnostics, not failures —
+    /// the same four cases Scoop's reader reports.
+    #[test]
+    fn parse_shim_file_reports_diagnostics_like_scoop() {
+        let shim = parse_shim_text(
+            "path = a\n\
+             no equals sign\n\
+             path = b\n\
+             env: = x\n\
+             path = /rooted\n",
+        );
+        assert_eq!(shim.path.as_deref(), Some("/rooted"));
+        assert_eq!(
+            shim.diagnostics,
+            [
+                "line 2: line has no key",
+                // The diagnostic is reported when the *replacement* appears and
+                // names the shadowed line, so the two paths produce two.
+                "line 1: a later path replaces this one",
+                "line 4: env: names no variable",
+                "line 3: a later path replaces this one",
+                "line 5: path must not start with a slash",
+            ]
+        );
+    }
+
+    /// Comments and blank lines are skipped; a key may be adjacent to `=`.
+    #[test]
+    fn parse_shim_file_skips_comments_and_allows_key_value() {
+        let shim = parse_shim_text("# c\n; c\n// c\n\npath=x\nargs=a\n");
+        assert_eq!(shim.path.as_deref(), Some("x"));
+        assert_eq!(shim.args, ["a"]);
+        assert!(shim.diagnostics.is_empty());
+    }
+
+    /// `%~dp0` is replaced case-insensitively, directory plus trailing `\`.
+    #[test]
+    fn dp0_expands_to_the_directory_with_a_trailing_separator() {
+        let dir = std::path::Path::new(r"C:\apps\foo\current");
+        // Scoop appends a separator unconditionally, so a value that already
+        // starts with one keeps both — `C:\apps\foo\current\\bin` is what the
+        // shim would produce too.
+        assert_eq!(
+            replace_dp0(r"%~dp0\bin\tool.exe", Some(dir)),
+            r"C:\apps\foo\current\\bin\tool.exe"
+        );
+        assert_eq!(
+            replace_dp0(r"%~DP0x %~dp0y", Some(dir)),
+            r"C:\apps\foo\current\x C:\apps\foo\current\y"
+        );
+        // No directory available leaves the marker alone.
+        assert_eq!(replace_dp0(r"%~dp0", None), r"%~dp0");
+    }
+
+    /// `%ENV%` expansion keeps unknown names and `%%` verbatim, like
+    /// `ExpandEnvironmentStringsW`.
+    #[test]
+    fn expand_env_keeps_unknown_names() {
+        assert_eq!(expand_env("%NOPE%"), "%NOPE%");
+        assert_eq!(expand_env("%%"), "%%");
+        assert_eq!(expand_env("plain"), "plain");
+    }
+
+    /// The body's declared version and capability list come from the resource
+    /// `build.rs` embeds — this is the end-to-end check that a shim hok writes
+    /// declares itself the way `shim info -v` reads it.
+    #[test]
+    fn embedded_shim_declares_its_version_and_features() {
+        let info = internal::pe::version_info_from_bytes(HOK_SHIM_BYTES)
+            .expect("the embedded shim carries a VERSIONINFO resource");
+        assert_eq!(info.version(), Some(env!("CARGO_PKG_VERSION")));
+        assert_eq!(
+            info.features(),
+            ["cwd", "env", "env-force", "expand", "dp0", "elevate"]
+        );
+        // The GUI variant declares the same body contract.
+        let gui = internal::pe::version_info_from_bytes(HOK_SHIM_GUI_BYTES)
+            .expect("the embedded GUI shim carries a VERSIONINFO resource");
+        assert_eq!(gui.version(), info.version());
+        assert_eq!(gui.features(), info.features());
+        // The two variants are separate builds (different PDB path, subsystem
+        // and checksum), so the origin check compares each against its own
+        // embedded copy rather than treating one as a flipped copy of the
+        // other.
+        let root = test_utils::tmpdir("shim_body_variants");
+        for (name, bytes) in [
+            ("console.exe", HOK_SHIM_BYTES),
+            ("gui.exe", HOK_SHIM_GUI_BYTES),
+        ] {
+            let path = root.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            assert_eq!(body_origin(&path), "bundled", "{name}");
+        }
+    }
+
+    /// The embedded templates are reported as `bundled`; anything else is
+    /// `custom`, and a body without a declaration renders `unknown`.
+    #[test]
+    fn body_origin_distinguishes_bundled_from_custom() {
+        let root = test_utils::tmpdir("shim_body_origin");
+        let bundled = root.join("bundled.exe");
+        std::fs::write(&bundled, HOK_SHIM_BYTES).unwrap();
+        assert_eq!(body_origin(&bundled), "bundled");
+        assert_eq!(body_info(&bundled).version, env!("CARGO_PKG_VERSION"));
+
+        let custom = root.join("custom.exe");
+        std::fs::write(&custom, b"not a PE image at all").unwrap();
+        assert_eq!(body_origin(&custom), "custom");
+        let info = body_info(&custom);
+        assert_eq!(info.version, "unknown");
+        assert!(info.features.is_empty());
+    }
+
+    /// `shim_details` renders upstream's field set: the target is unquoted,
+    /// `Env` keeps the `env:` prefixes, and diagnostics join with `; `.
+    #[test]
+    fn shim_details_carries_upstream_fields() {
+        let root = test_utils::tmpdir("shim_details_fields");
+        let session = test_utils::test_session(&root);
+        let shims = session.shims_dir();
+        std::fs::create_dir_all(&shims).unwrap();
+        std::fs::write(shims.join("probe.exe"), HOK_SHIM_BYTES).unwrap();
+        std::fs::write(
+            shims.join("probe.shim"),
+            "path = \"C:\\apps\\foo\\foo.exe\"\r\n\
+             args = --flag\r\n\
+             cwd = sub\r\n\
+             elevate = false\r\n\
+             env:FOO = bar\r\n\
+             oops\r\n",
+        )
+        .unwrap();
+
+        let plain = shim_details(&session, &shims.join("probe.shim"), false);
+        assert_eq!(plain.info.name, "probe");
+        assert_eq!(plain.shim_type, "Application");
+        assert_eq!(plain.target.as_deref(), Some(r"C:\apps\foo\foo.exe"));
+        assert_eq!(plain.args.as_deref(), Some("--flag"));
+        assert_eq!(plain.cwd.as_deref(), Some("sub"));
+        assert_eq!(plain.elevate, Some(false));
+        assert_eq!(plain.env.as_deref(), Some("env:FOO = bar"));
+        assert_eq!(
+            plain.diagnostics.as_deref(),
+            Some("line 6: line has no key")
+        );
+        assert!(plain.body.is_none(), "-v is what adds the body block");
+
+        let detailed = shim_details(&session, &shims.join("probe.shim"), true);
+        let body = detailed.body.expect("verbose details carry the body");
+        assert_eq!(body.version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(body.origin, "bundled");
+
+        // A body that declares `dp0`/`expand` gets the values resolved the way
+        // the shim would compute them: `%~dp0` is the target's directory, and
+        // unknown `%ENV%` names stay verbatim.
+        std::fs::write(shims.join("resolved.exe"), HOK_SHIM_BYTES).unwrap();
+        std::fs::write(
+            shims.join("resolved.shim"),
+            "path = \"C:\\apps\\foo\\foo.exe\"\r\n\
+             args = --dir \"%~dp0\"\r\n\
+             cwd = %~dp0sub\r\n\
+             env:UNKNOWN = %HOK_TEST_NOT_SET%\r\n",
+        )
+        .unwrap();
+        let resolved = shim_details(&session, &shims.join("resolved.shim"), true);
+        assert_eq!(resolved.args.as_deref(), Some("--dir \"C:\\apps\\foo\\\""));
+        assert_eq!(resolved.cwd.as_deref(), Some("C:\\apps\\foo\\sub"));
+        assert_eq!(
+            resolved.env.as_deref(),
+            Some("env:UNKNOWN = %HOK_TEST_NOT_SET%")
+        );
     }
 }

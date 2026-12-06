@@ -2,7 +2,8 @@
 
 use clap::{ArgAction, Parser, Subcommand};
 use libscoop::{
-    Session, ShimInfo, add_custom, list_shim_info, remove_by_name, shim_file, shim_info,
+    Session, ShimDetails, ShimInfo, add_custom, list_shim_info, remove_by_name, shim_details,
+    shim_file,
 };
 
 use crate::format::{pad_visual, visual_width};
@@ -187,7 +188,11 @@ pub async fn execute(args: Args, session: &Session) -> Result<()> {
                 ));
                 return Err(crate::ExitCode(2).into());
             };
-            render(&[shim_info(session, &path)]);
+            // `-v` is the binary's global verbosity flag (upstream spells the
+            // same intent as `scoop shim info <name> -v`), so the detailed body
+            // block keys off the shared switch rather than a second `-v` this
+            // subcommand cannot own.
+            render_details(&shim_details(session, &path, output::show_steps()));
         }
     }
 
@@ -278,6 +283,108 @@ fn render(infos: &[ShimInfo]) {
         ],
     ) {
         println!("{line}");
+    }
+}
+
+/// Render one shim as upstream's `Get-ShimInfo` property list.
+///
+/// Upstream returns a bare `PSCustomObject`, which PowerShell formats as
+/// `Name : value` lines in insertion order; `-v` inserts `Body`/`Features`
+/// before `Alternatives`/`IsGlobal`/`IsHidden`
+/// (`lib/shim.ps1` → `Get-ShimInfo`). Field names are localized like the
+/// `list` headers; values keep upstream's spelling/invariants.
+fn render_details(details: &ShimDetails) {
+    let yes = hok_i18n::t!("cmd.shim_true");
+    let no = hok_i18n::t!("cmd.shim_false");
+    let mut fields: Vec<(String, String)> = vec![
+        (
+            hok_i18n::t!("cmd.shim_field_name"),
+            details.info.name.clone(),
+        ),
+        (
+            hok_i18n::t!("cmd.shim_field_path"),
+            details.info.path.display().to_string(),
+        ),
+        (
+            hok_i18n::t!("cmd.shim_field_source"),
+            details.info.source.clone(),
+        ),
+        (
+            hok_i18n::t!("cmd.shim_field_type"),
+            details.shim_type.clone(),
+        ),
+    ];
+    let mut push = |label: String, value: String| fields.push((label, value));
+
+    if let Some(target) = &details.target {
+        push(hok_i18n::t!("cmd.shim_field_target"), target.clone());
+    }
+    if let Some(args) = &details.args {
+        push(hok_i18n::t!("cmd.shim_field_args"), args.clone());
+    }
+    if let Some(cwd) = &details.cwd {
+        push(hok_i18n::t!("cmd.shim_field_cwd"), cwd.clone());
+    }
+    if let Some(elevate) = details.elevate {
+        push(
+            hok_i18n::t!("cmd.shim_field_elevate"),
+            (if elevate { &yes } else { &no }).clone(),
+        );
+    }
+    if let Some(env) = &details.env {
+        push(hok_i18n::t!("cmd.shim_field_env"), env.clone());
+    }
+    if let Some(diagnostics) = &details.diagnostics {
+        push(
+            hok_i18n::t!("cmd.shim_field_diagnostics"),
+            diagnostics.clone(),
+        );
+    }
+    if let Some(body) = &details.body {
+        push(
+            hok_i18n::t!("cmd.shim_field_body"),
+            format!("{} ({})", body.version, body.origin),
+        );
+        let features = if body.features.is_empty() {
+            hok_i18n::t!("cmd.shim_unknown")
+        } else {
+            body.features.join(" ")
+        };
+        push(hok_i18n::t!("cmd.shim_field_features"), features);
+    }
+    if !details.info.alternatives.is_empty() {
+        push(
+            hok_i18n::t!("cmd.shim_field_alternatives"),
+            details.info.alternatives.clone(),
+        );
+    }
+    push(
+        hok_i18n::t!("cmd.shim_field_is_global"),
+        (if details.info.is_global { &yes } else { &no }).clone(),
+    );
+    push(
+        hok_i18n::t!("cmd.shim_field_is_hidden"),
+        (if details.info.is_hidden { &yes } else { &no }).clone(),
+    );
+
+    let width = fields
+        .iter()
+        .map(|(label, _)| visual_width(label))
+        .max()
+        .unwrap_or(0);
+    for (label, value) in fields {
+        let pad = " ".repeat(width - visual_width(&label));
+        let mut lines = value.split('\n');
+        println!(
+            "{}{pad} : {}",
+            style::emphasis(&label),
+            lines.next().unwrap_or_default()
+        );
+        for continuation in lines {
+            // Continuation lines of a multi-line value (`Env`) start at the
+            // value column so the field still reads as one block.
+            println!("{:width$}{}", "", continuation, width = width + 3);
+        }
     }
 }
 

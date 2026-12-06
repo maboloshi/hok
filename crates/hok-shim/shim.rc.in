@@ -1,0 +1,25 @@
+1 VERSIONINFO
+FILEVERSION @VERSION_COMMA@
+PRODUCTVERSION @VERSION_COMMA@
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "Comments", "Features: @FEATURES@"
+      VALUE "CompanyName", "hok"
+      VALUE "FileDescription", "hok shim launcher"
+      VALUE "FileVersion", "@VERSION@"
+      VALUE "InternalName", "@INTERNAL_NAME@"
+      VALUE "OriginalFilename", "@ORIGINAL_FILENAME@"
+      VALUE "ProductName", "hok-shim"
+      VALUE "ProductVersion", "@VERSION@"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
