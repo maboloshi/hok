@@ -90,8 +90,8 @@ pub use package::{QueryOption, SyncOption};
 pub use session::Session;
 pub use shim::{
     AlterOutcome, BodyInfo, ShimDetails, ShimFile, ShimInfo, UpdateReport, add_custom, alter_shim,
-    list_shim_info, read_shim_file, remove_by_name, shim_details, shim_file, shim_info,
-    update_shims,
+    list_shim_info, read_shim_file, refresh_all_shims, remove_by_name, shim_details, shim_file,
+    shim_info, update_shims,
 };
 
 /// Public filesystem helpers (thin facade over [`internal::fs`]).

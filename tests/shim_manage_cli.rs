@@ -181,3 +181,89 @@ fn alter_without_input_fails() {
             .contains("appa")
     );
 }
+
+// ─── shim template package (`config shim`) ─────────────────────────────────
+
+/// Install a package directory that provides `shim.exe`, copying the hok binary
+/// itself: any same-architecture PE is accepted as a template.
+fn install_template_package(fixture: &Fixture, source: &str) -> PathBuf {
+    let template = fixture
+        .scoop
+        .join("apps")
+        .join(source)
+        .join("current")
+        .join("shim.exe");
+    std::fs::create_dir_all(template.parent().expect("template parent"))
+        .expect("create template dir");
+    std::fs::copy(env!("CARGO_BIN_EXE_hok"), &template).expect("copy template");
+    template
+}
+
+/// `config shim <pkg>` refreshes every shim immediately (upstream
+/// `Complete-ConfigChange` → `Update-ShimInstance`).
+#[test]
+fn config_set_shim_refreshes_existing_shims() {
+    let fixture = Fixture::new("config_shim");
+    let shims = fixture.shims();
+    std::fs::write(
+        shims.join("demo.shim"),
+        "path = \"C:\\\\x\\\\demo.exe\"\r\n",
+    )
+    .expect("write .shim");
+    std::fs::write(shims.join("demo.exe"), b"stale stub").expect("write stub");
+    let template = install_template_package(&fixture, "tpl");
+
+    let (code, out) = run(&fixture.home, &fixture.scoop, &["config", "shim", "tpl"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("set to 'tpl'"),
+        "the setting is acknowledged:\n{out}"
+    );
+    assert_eq!(
+        std::fs::read(shims.join("demo.exe")).unwrap(),
+        std::fs::read(&template).unwrap(),
+        "the configured template body replaces the stub"
+    );
+}
+
+/// `shim_auto_refresh = false` defers the refresh to `hok shim update`.
+#[test]
+fn config_set_shim_respects_auto_refresh_off() {
+    let fixture = Fixture::new("config_shim_off");
+    let shims = fixture.shims();
+    std::fs::write(
+        shims.join("demo.shim"),
+        "path = \"C:\\\\x\\\\demo.exe\"\r\n",
+    )
+    .expect("write .shim");
+    std::fs::write(shims.join("demo.exe"), b"stale stub").expect("write stub");
+    install_template_package(&fixture, "tpl");
+
+    let (code, out) = run(
+        &fixture.home,
+        &fixture.scoop,
+        &["config", "shim_auto_refresh", "false"],
+    );
+    assert_eq!(code, 0, "{out}");
+    let (code, out) = run(&fixture.home, &fixture.scoop, &["config", "shim", "tpl"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("Run 'hok shim update'"),
+        "the user is told how to apply it:\n{out}"
+    );
+    assert_eq!(
+        std::fs::read(shims.join("demo.exe")).unwrap(),
+        b"stale stub",
+        "no refresh when auto refresh is off"
+    );
+}
+
+/// A configured package that is not installed falls back with upstream's
+/// warning instead of failing the `config set`.
+#[test]
+fn config_set_unknown_shim_warns_and_falls_back() {
+    let fixture = Fixture::new("config_shim_unknown");
+    let (code, out) = run(&fixture.home, &fixture.scoop, &["config", "shim", "ghost"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("'ghost' is not installed"), "{out}");
+}

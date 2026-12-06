@@ -340,6 +340,17 @@ pub struct ConfigInner {
     #[serde(skip_serializing_if = "Option::is_none")]
     ignore_failures: Option<bool>,
 
+    /// Package that provides the shim template (`shim.exe`), upstream's
+    /// `shim` setting. Unset means the body embedded in `hok` is used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shim: Option<String>,
+
+    /// Apply a new shim template to the existing shims immediately
+    /// (upstream's `shim_auto_refresh`, default `true`). When `false` the
+    /// user applies it with `hok shim update`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shim_auto_refresh: Option<bool>,
+
     /// When `true`, install/update/uninstall/reset proceed even if the app
     /// is currently running; only a warning is shown instead of aborting
     /// (matches Scoop's `ignore_running_processes` config).
@@ -533,6 +544,19 @@ impl Config {
     #[inline]
     pub fn ignore_running_processes(&self) -> bool {
         self.inner.ignore_running_processes.unwrap_or(false)
+    }
+
+    /// Get the `shim` config: the package that provides the shim template.
+    #[inline]
+    pub fn shim(&self) -> Option<&str> {
+        self.inner.shim.as_deref()
+    }
+
+    /// Whether a new shim template is applied to existing shims immediately
+    /// (upstream's `shim_auto_refresh`, default `true`).
+    #[inline]
+    pub fn shim_auto_refresh(&self) -> bool {
+        self.inner.shim_auto_refresh.unwrap_or(true)
     }
 
     /// Get the configured aliases (`alias` field in config).
@@ -825,6 +849,23 @@ impl Config {
                     Err(_) => return Err(Error::ConfigValueInvalid(value.to_owned())),
                 },
             },
+            // The template package name; an empty value restores the embedded
+            // body. Upstream stores it as a plain string and resolves it on
+            // use, so an unknown package is a warning at refresh time rather
+            // than a write-time error.
+            "shim" => {
+                self.inner.shim = match is_unset {
+                    true => None,
+                    false => Some(value.to_string()),
+                }
+            }
+            "shim_auto_refresh" => match is_unset {
+                true => self.inner.shim_auto_refresh = None,
+                false => match value.parse::<bool>() {
+                    Ok(v) => self.inner.shim_auto_refresh = Some(v),
+                    Err(_) => return Err(Error::ConfigValueInvalid(value.to_owned())),
+                },
+            },
             "no_color" => match is_unset {
                 true => self.inner.no_color = None,
                 false => match value.parse::<bool>() {
@@ -928,6 +969,8 @@ impl Default for Config {
             global_path: default::global_path(),
             ignore_failures: Default::default(),
             ignore_running_processes: Default::default(),
+            shim: Default::default(),
+            shim_auto_refresh: Default::default(),
             last_update: Default::default(),
             use_isolated_path: Default::default(),
             use_sqlite_cache: Default::default(),
@@ -1245,6 +1288,8 @@ const SETTINGS: &[&str] = &[
     "no_junction",
     "proxy",
     "root_path",
+    "shim",
+    "shim_auto_refresh",
     "use_git_history",
     "use_isolated_path",
     "use_sqlite_cache",
@@ -1308,6 +1353,8 @@ const SHARED_KEYS: &[&str] = &[
     "no_junction",
     "private_hosts",
     "proxy",
+    "shim",
+    "shim_auto_refresh",
     "use_git_history",
     "use_isolated_path",
     "use_sqlite_cache",
@@ -1378,7 +1425,6 @@ const OFFICIAL_ONLY_KEYS: &[&str] = &[
     "hold_update_until",
     "scoop_branch",
     "scoop_repo",
-    "shim",
     "show_manifest",
     "show_update_log",
     "update_nightly",
@@ -1657,7 +1703,6 @@ mod tests {
             "aria2-fallback-enabled",
             "debug",
             "force_update",
-            "shim",
         ] {
             let err = crate::config::set(&session, key, "x").unwrap_err();
             assert!(
@@ -1672,6 +1717,39 @@ mod tests {
             matches!(err, Error::ConfigKeyInvalid(_)),
             "unexpected error {err}"
         );
+    }
+
+    /// The shim template settings are real settings now: `shim` takes a
+    /// package name, `shim_auto_refresh` a boolean defaulting to `true`.
+    #[test]
+    fn shim_template_keys_round_trip() {
+        let session = test_session("config_shim_template");
+        crate::config::set(&session, "shim", "scoop-shim").unwrap();
+        assert_eq!(
+            session.config().shim(),
+            Some("scoop-shim"),
+            "shim package name"
+        );
+        assert!(
+            session.config().shim_auto_refresh(),
+            "auto refresh defaults to true"
+        );
+
+        crate::config::set(&session, "shim_auto_refresh", "false").unwrap();
+        assert!(!session.config().shim_auto_refresh());
+        assert!(
+            matches!(
+                crate::config::set(&session, "shim_auto_refresh", "maybe"),
+                Err(crate::Error::ConfigValueInvalid(value)) if value == "maybe"
+            ),
+            "a non-boolean must be refused"
+        );
+
+        // Unsetting restores both defaults.
+        crate::config::set(&session, "shim", "").unwrap();
+        assert_eq!(session.config().shim(), None);
+        crate::config::set(&session, "shim_auto_refresh", "").unwrap();
+        assert!(session.config().shim_auto_refresh());
     }
 
     /// First run migrates supported keys from Scoop's read-only file into a

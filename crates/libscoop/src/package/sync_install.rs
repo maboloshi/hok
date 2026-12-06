@@ -996,6 +996,17 @@ async fn commit_one_install(
         return Err(Error::Custom(format!("scoop-install.json write: {}", e)));
     }
 
+    // The package that provides the shim template refreshes the existing shims
+    // as soon as it is installed (upstream `lib/install.ps1`: `if ($app -eq
+    // (get_config SHIM)) { Update-ShimInstance }`).
+    if session
+        .config()
+        .shim()
+        .is_some_and(|shim| shim.eq_ignore_ascii_case(pkg.name()))
+    {
+        shim::refresh_all_shims(session)?;
+    }
+
     Ok(())
 }
 
@@ -1313,6 +1324,38 @@ mod tests {
             url
         );
         assert!(!url.contains("apps"), "url is the source, not an app path");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Installing the configured template package refreshes the existing shims
+    /// (upstream `lib/install.ps1`: `if ($app -eq (get_config SHIM))`).
+    #[tokio::test]
+    async fn installing_the_template_package_refreshes_shims() {
+        let root = crate::test_utils::tmpdir("install_shim_refresh");
+        let session = crate::test_utils::test_session(&root);
+        crate::config::set(&session, "shim", "myapp").unwrap();
+
+        let shims = session.shims_dir();
+        std::fs::create_dir_all(&shims).unwrap();
+        std::fs::write(
+            shims.join("demo.shim"),
+            "path = \"C:\\\\x\\\\demo.exe\"\r\n",
+        )
+        .unwrap();
+        std::fs::write(shims.join("demo.exe"), b"stale").unwrap();
+
+        let manifest_path = root.join("myapp.json");
+        std::fs::write(&manifest_path, NO_DOWNLOAD_MANIFEST).unwrap();
+        install(&session, &[manifest_path.to_str().unwrap()], &[])
+            .await
+            .unwrap();
+
+        assert_ne!(
+            std::fs::read(shims.join("demo.exe")).unwrap(),
+            b"stale",
+            "the template package must refresh existing stubs on install"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

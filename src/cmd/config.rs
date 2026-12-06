@@ -442,6 +442,16 @@ fn list_all_rows(session: &Session) -> Vec<ConfigRow> {
         ConfigCell::text(config.root_path().display().to_string()),
         ConfigCell::text(Config::default_root_path().display().to_string()),
     ));
+    rows.push(row(
+        "shim",
+        ConfigCell::optional(config.shim().map(str::to_owned)),
+        ConfigCell::Unset,
+    ));
+    rows.push(row(
+        "shim_auto_refresh",
+        ConfigCell::text(fmt_bool(config.shim_auto_refresh())),
+        ConfigCell::text("true"),
+    ));
 
     let isolated = config.use_isolated_path();
     rows.push(row(

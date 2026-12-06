@@ -333,6 +333,8 @@ pub(crate) fn announce_path_additions(session: &Session, added: &[PathBuf]) {
 ///   needed. The user scope is always handled; the machine scope only with
 ///   administrator rights (upstream's `is_admin` guard).
 /// - `use_sqlite_cache = true`: build the SQLite cache now (`Set-ScoopDB`).
+/// - `shim`: refresh every shim with the new template body, unless
+///   `shim_auto_refresh` is turned off (then `hok shim update` applies it).
 pub fn complete_config_change(
     session: &Session,
     key: &str,
@@ -351,6 +353,19 @@ pub fn complete_config_change(
             session.output().info(hok_i18n::t!("cmd.sqlite_cache_init"));
             let conn = crate::package::manifest_cache::open(session)?;
             crate::package::manifest_cache::populate(&conn, session)
+        }
+        "shim" => {
+            if session.config().shim_auto_refresh() {
+                // Upstream prints the update transcript (`| Out-Host`); the
+                // command itself reports nothing here, so `config set` stays a
+                // one-line acknowledgement.
+                crate::shim::refresh_all_shims(session)?;
+            } else {
+                session
+                    .output()
+                    .info(hok_i18n::t!("cmd.shim_auto_refresh_off"));
+            }
+            Ok(())
         }
         _ => Ok(()),
     }

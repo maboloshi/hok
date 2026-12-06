@@ -64,6 +64,37 @@ pub fn is_gui(path: &Path) -> bool {
     subsystem(path) == Some(SUBSYSTEM_WINDOWS_GUI)
 }
 
+/// Read the PE `Machine` field (`IMAGE_FILE_MACHINE_*`) of an executable.
+///
+/// Used to check that a shim template package supplies a body for this build's
+/// architecture; `None` when the file is not a readable PE image.
+pub fn machine(path: &Path) -> Option<u16> {
+    let bytes = std::fs::read(path).ok()?;
+    machine_of_bytes(&bytes)
+}
+
+/// [`machine`] for an image already in memory.
+pub fn machine_of_bytes(bytes: &[u8]) -> Option<u16> {
+    let pe_off = pe_offset(bytes)?;
+    read_u16(bytes, pe_off + 4)
+}
+
+/// Overwrite the PE `Subsystem` field in an image held in memory.
+///
+/// A template package ships one body; Scoop flips its subsystem to match the
+/// target (`Set-PESubsystem`), and hok does the same for a configured template
+/// instead of carrying two builds of it. A short or non-PE buffer is left
+/// untouched.
+pub fn set_subsystem(bytes: &mut [u8], subsystem: u16) {
+    let Some(pe_off) = pe_offset(bytes) else {
+        return;
+    };
+    let at = pe_off + 0x5C;
+    if at + 1 < bytes.len() {
+        bytes[at..at + 2].copy_from_slice(&subsystem.to_le_bytes());
+    }
+}
+
 // ─── VERSIONINFO resource ────────────────────────────────────────────────────
 
 /// The strings a shim body declares about itself.

@@ -237,17 +237,12 @@ fn write_exe_shim(
     shims_dir: &Path,
     owner: &str,
 ) -> Fallible<()> {
-    // Pick the shim variant matching the target's PE subsystem: GUI targets
-    // get the GUI-subsystem shim (no console window on double-click; the
-    // invoking shell does not wait, like running the GUI program directly);
-    // everything else — console, unknown, or unreadable — gets the console
-    // shim (the shell waits for it, so interactive children keep working
-    // with stdin).
-    let shim_bytes = if internal::pe::is_gui(Path::new(target_abs)) {
-        HOK_SHIM_GUI_BYTES
-    } else {
-        HOK_SHIM_BYTES
-    };
+    // The body follows the target's PE subsystem: GUI targets get a
+    // GUI-subsystem body (no console window on double-click; the invoking
+    // shell does not wait), everything else a console one. A configured
+    // template package provides the bytes; the embedded variants are the
+    // fallback.
+    let shim_bytes = template_body(session, internal::pe::is_gui(Path::new(target_abs)));
 
     // Use the embedded hok-shim binary as the native .exe shim
     let shim_exe = shims_dir.join(format!("{}.exe", shim.name));
@@ -260,7 +255,7 @@ fn write_exe_shim(
     handle_existing_shim(session, &shim_meta, owner)?;
 
     // Write the embedded shim (selected variant)
-    if let Err(e) = std::fs::write(&shim_exe, shim_bytes) {
+    if let Err(e) = std::fs::write(&shim_exe, &shim_bytes) {
         // The stub cannot be overwritten while it is running
         // (e.g. `hok update hok` — the running hok was launched
         // through shims\hok.exe). The stub is version-independent
@@ -809,7 +804,7 @@ pub fn shim_details(session: &Session, shim_path: &Path, verbose: bool) -> ShimD
     // Upstream's `-Detailed` block lives inside `if ($shim)`, so a `.ps1` shim
     // never reports a body.
     let body = (verbose && !is_script).then(|| {
-        let body = body_info(&info.path);
+        let body = body_info(session, &info.path);
         // Scoop re-resolves the displayed values only when the body announces
         // `expand` or `dp0`; older bodies leave the raw text alone.
         if body.features.iter().any(|f| f == "expand" || f == "dp0") {
@@ -870,29 +865,37 @@ pub fn shim_details(session: &Session, shim_path: &Path, verbose: bool) -> ShimD
 }
 
 /// Read the body declaration for a shim's executable.
-fn body_info(exe: &Path) -> BodyInfo {
+fn body_info(session: &Session, exe: &Path) -> BodyInfo {
     let info = internal::pe::version_info(exe).unwrap_or_default();
     let features = info.features();
     BodyInfo {
         version: info.version().unwrap_or("unknown").to_owned(),
-        origin: body_origin(exe).to_owned(),
+        origin: body_origin(session, exe),
         features,
     }
 }
 
 /// Classify a shim body: hok's embedded templates, the configured template
 /// package, or a third-party replacement.
-fn body_origin(exe: &Path) -> &'static str {
+///
+/// Upstream compares the body hash against the builtin body and the resolved
+/// template (`Get-ShimBodyHash`), so a shim created from a template package is
+/// reported under that package's name.
+fn body_origin(session: &Session, exe: &Path) -> String {
     let Some(hash) = internal::pe::body_hash(exe) else {
-        return "custom";
+        return "custom".to_owned();
     };
     if hash == internal::pe::body_hash_bytes(HOK_SHIM_BYTES)
         || hash == internal::pe::body_hash_bytes(HOK_SHIM_GUI_BYTES)
     {
-        "bundled"
-    } else {
-        "custom"
+        return "bundled".to_owned();
     }
+    if let Some(template) = package_template(session, false)
+        && internal::pe::body_hash(&template).is_some_and(|template| template == hash)
+    {
+        return session.config().shim().unwrap_or("custom").to_owned();
+    }
+    "custom".to_owned()
 }
 
 /// Strip one surrounding pair of double quotes, like Scoop's
@@ -1467,6 +1470,126 @@ pub struct UpdateReport {
     pub skipped: Vec<String>,
 }
 
+/// Refresh every shim in the local scope, plus the global one when elevated —
+/// upstream's `Update-ShimInstance` with no `-Global` argument.
+///
+/// The session's scope flag is restored afterwards, so a hook cannot leave the
+/// caller pointed at another root.
+pub fn refresh_all_shims(session: &Session) -> Fallible<UpdateReport> {
+    let was_global = session.is_global();
+    let scopes: &[bool] = if session.is_admin() {
+        &[false, true]
+    } else {
+        &[false]
+    };
+    let mut combined = UpdateReport::default();
+    for &scope in scopes {
+        session.set_global(scope);
+        match update_shims(session, &[]) {
+            Ok(report) => {
+                combined.updated += report.updated;
+                combined.skipped.extend(report.skipped);
+            }
+            Err(err) => {
+                session.set_global(was_global);
+                return Err(err);
+            }
+        }
+    }
+    session.set_global(was_global);
+    Ok(combined)
+}
+
+/// The body bytes for a new or refreshed shim.
+///
+/// Prefers the configured template package's `shim.exe` and flips its PE
+/// subsystem to match the target (upstream's `Set-PESubsystem`), falling back
+/// to the embedded console/GUI variant.
+fn template_body(session: &Session, gui: bool) -> Vec<u8> {
+    package_template(session, true)
+        .and_then(|template| body_from_template(&template, gui))
+        .unwrap_or_else(|| embedded_body(gui))
+}
+
+/// Read a template package's body and flip its subsystem to match the target.
+fn body_from_template(template: &Path, gui: bool) -> Option<Vec<u8>> {
+    let mut bytes = std::fs::read(template).ok()?;
+    internal::pe::set_subsystem(&mut bytes, if gui { 2 } else { 3 });
+    Some(bytes)
+}
+
+/// The console or GUI body hok embeds.
+fn embedded_body(gui: bool) -> Vec<u8> {
+    if gui {
+        HOK_SHIM_GUI_BYTES.to_vec()
+    } else {
+        HOK_SHIM_BYTES.to_vec()
+    }
+}
+
+/// Resolve the configured template package's `shim.exe`, warning once per
+/// source about a fallback — upstream's `Get-ShimTemplate` + `Get-ShimTemplate`
+/// warnings.
+fn package_template(session: &Session, announce: bool) -> Option<PathBuf> {
+    let config = session.config();
+    let source = config.shim()?.trim();
+    if source.is_empty() {
+        return None;
+    }
+
+    // The package is looked up in the local scope first, then global
+    // (upstream's `foreach ($scope in $false, $true)`).
+    for root in [config.root_path(), config.global_path()] {
+        let template = root
+            .join("apps")
+            .join(source)
+            .join("current")
+            .join("shim.exe");
+        if !template.is_file() {
+            continue;
+        }
+        if internal::pe::machine(&template) == internal::pe::machine_of_bytes(HOK_SHIM_BYTES) {
+            return Some(template);
+        }
+        if announce {
+            warn_once(session, source, || {
+                hok_i18n::t!("cmd.shim_template_arch", source = source)
+            });
+        }
+        return None;
+    }
+
+    if announce {
+        let installed = [config.root_path(), config.global_path()]
+            .iter()
+            .any(|root| root.join("apps").join(source).is_dir());
+        warn_once(session, source, || {
+            if installed {
+                hok_i18n::t!("cmd.shim_template_not_package", source = source)
+            } else {
+                hok_i18n::t!("cmd.shim_template_not_installed", source = source)
+            }
+        });
+    }
+    None
+}
+
+/// Emit `message` once per template source in this process.
+fn warn_once(session: &Session, source: &str, message: impl FnOnce() -> String) {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+
+    static WARNED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let warned = WARNED.get_or_init(|| Mutex::new(HashSet::new()));
+    let inserted = warned
+        .lock()
+        .map(|mut warned| warned.insert(source.to_ascii_lowercase()))
+        .unwrap_or(false);
+    if inserted {
+        session.output().warn(message());
+    }
+}
+
 /// Refresh the `.exe` stub of every shim in the session's scope from the
 /// embedded body, mirroring Scoop's `Update-ShimInstance`.
 ///
@@ -1477,6 +1600,10 @@ pub struct UpdateReport {
 /// exactly like upstream; when the retry fails it is reported in
 /// [`UpdateReport::skipped`] and restored.
 pub fn update_shims(session: &Session, names: &[String]) -> Fallible<UpdateReport> {
+    // Upstream resolves the template before looking at the directory
+    // (`Get-ShimTemplate` runs before `Test-Path $shimDir`), so a broken
+    // `shim` setting warns even when there is nothing to update.
+    let template = package_template(session, true);
     let shims_dir = session.shims_dir();
     if !shims_dir.is_dir() {
         return Ok(UpdateReport::default());
@@ -1527,12 +1654,11 @@ pub fn update_shims(session: &Session, names: &[String]) -> Fallible<UpdateRepor
             // An unreadable target keeps the stub's current flavour, like
             // upstream's `Get-PESubsystem` fallback.
             .unwrap_or_else(|| internal::pe::is_gui(&dest));
-        let body = if gui {
-            HOK_SHIM_GUI_BYTES
-        } else {
-            HOK_SHIM_BYTES
-        };
-        match replace_stub(&dest, body) {
+        let body = template
+            .as_deref()
+            .and_then(|template| body_from_template(template, gui))
+            .unwrap_or_else(|| embedded_body(gui));
+        match replace_stub(&dest, &body) {
             Ok(()) => report.updated += 1,
             Err(_) => report.skipped.push(name.to_owned()),
         }
@@ -2527,13 +2653,14 @@ mod tests {
         // embedded copy rather than treating one as a flipped copy of the
         // other.
         let root = test_utils::tmpdir("shim_body_variants");
+        let session = test_utils::test_session(&root);
         for (name, bytes) in [
             ("console.exe", HOK_SHIM_BYTES),
             ("gui.exe", HOK_SHIM_GUI_BYTES),
         ] {
             let path = root.join(name);
             std::fs::write(&path, bytes).unwrap();
-            assert_eq!(body_origin(&path), "bundled", "{name}");
+            assert_eq!(body_origin(&session, &path), "bundled", "{name}");
         }
     }
 
@@ -2542,15 +2669,19 @@ mod tests {
     #[test]
     fn body_origin_distinguishes_bundled_from_custom() {
         let root = test_utils::tmpdir("shim_body_origin");
+        let session = test_utils::test_session(&root);
         let bundled = root.join("bundled.exe");
         std::fs::write(&bundled, HOK_SHIM_BYTES).unwrap();
-        assert_eq!(body_origin(&bundled), "bundled");
-        assert_eq!(body_info(&bundled).version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(body_origin(&session, &bundled), "bundled");
+        assert_eq!(
+            body_info(&session, &bundled).version,
+            env!("CARGO_PKG_VERSION")
+        );
 
         let custom = root.join("custom.exe");
         std::fs::write(&custom, b"not a PE image at all").unwrap();
-        assert_eq!(body_origin(&custom), "custom");
-        let info = body_info(&custom);
+        assert_eq!(body_origin(&session, &custom), "custom");
+        let info = body_info(&session, &custom);
         assert_eq!(info.version, "unknown");
         assert!(info.features.is_empty());
     }
@@ -2755,6 +2886,118 @@ mod tests {
             AlterOutcome::Unchanged {
                 source: "otherapp".to_owned()
             }
+        );
+    }
+
+    // ─── shim template package ─────────────────────────────────────────────
+
+    /// Write `bytes` as the configured template package's `shim.exe` and
+    /// register the package name.
+    fn install_template(session: &Session, root: &Path, source: &str, bytes: &[u8]) {
+        let template = root
+            .join("apps")
+            .join(source)
+            .join("current")
+            .join("shim.exe");
+        std::fs::create_dir_all(template.parent().unwrap()).unwrap();
+        std::fs::write(&template, bytes).unwrap();
+        crate::config::set(session, "shim", source).unwrap();
+    }
+
+    /// A body that differs from the embedded one but is still a valid shim
+    /// image (same machine, same resource).
+    fn distinct_template_body() -> Vec<u8> {
+        let mut bytes = HOK_SHIM_BYTES.to_vec();
+        bytes.extend_from_slice(b"template-marker");
+        bytes
+    }
+
+    /// `template_body` copies the configured package's body and patches the
+    /// subsystem to match the target, instead of switching embedded variants.
+    #[test]
+    fn template_body_uses_the_configured_package() {
+        let root = test_utils::tmpdir("shim_template_body");
+        let session = test_utils::test_session(&root);
+        let bytes = distinct_template_body();
+        install_template(&session, &root, "tpl", &bytes);
+
+        let console = template_body(&session, false);
+        assert_eq!(
+            console, bytes,
+            "the package body is used for a console target"
+        );
+        let gui = template_body(&session, true);
+        assert_eq!(gui.len(), bytes.len());
+
+        let gui_path = root.join("patched-gui.exe");
+        std::fs::write(&gui_path, &gui).unwrap();
+        assert!(internal::pe::is_gui(&gui_path), "subsystem must be flipped");
+
+        // The package body is reported under the package's name, not `custom`.
+        let installed = session.shims_dir().join("demo.exe");
+        std::fs::create_dir_all(session.shims_dir()).unwrap();
+        std::fs::write(&installed, &bytes).unwrap();
+        assert_eq!(body_origin(&session, &installed), "tpl");
+    }
+
+    /// A template for another architecture is refused and the embedded body is
+    /// used instead.
+    #[test]
+    fn template_body_falls_back_for_a_foreign_architecture() {
+        let root = test_utils::tmpdir("shim_template_arch");
+        let session = test_utils::test_session(&root);
+        let mut bytes = distinct_template_body();
+        // `IMAGE_FILE_MACHINE_ARM64` at PE + 4.
+        let pe_off =
+            u32::from_le_bytes([bytes[0x3C], bytes[0x3D], bytes[0x3E], bytes[0x3F]]) as usize;
+        bytes[pe_off + 4..pe_off + 6].copy_from_slice(&0xAA64u16.to_le_bytes());
+        install_template(&session, &root, "tpl", &bytes);
+
+        assert_eq!(template_body(&session, false), HOK_SHIM_BYTES);
+        assert_eq!(template_body(&session, true), HOK_SHIM_GUI_BYTES);
+    }
+
+    /// `update_shims` refreshes stubs from the configured template, and a
+    /// configured-but-missing package falls back to the embedded body.
+    #[test]
+    fn update_uses_the_configured_template() {
+        let root = test_utils::tmpdir("shim_update_template");
+        let session = test_utils::test_session(&root);
+        let shims = session.shims_dir();
+        std::fs::create_dir_all(&shims).unwrap();
+        let target = root.join("app.exe");
+        test_utils::write_fake_pe(&target, 3);
+        std::fs::write(
+            shims.join("demo.shim"),
+            format!("path = \"{}\"\r\n", target.display()),
+        )
+        .unwrap();
+        std::fs::write(shims.join("demo.exe"), b"stale").unwrap();
+
+        let bytes = distinct_template_body();
+        install_template(&session, &root, "tpl", &bytes);
+        update_shims(&session, &[]).unwrap();
+        assert_eq!(std::fs::read(shims.join("demo.exe")).unwrap(), bytes);
+
+        // The package vanished: the embedded body takes over again.
+        std::fs::remove_dir_all(root.join("apps").join("tpl")).unwrap();
+        update_shims(&session, &[]).unwrap();
+        assert_eq!(
+            std::fs::read(shims.join("demo.exe")).unwrap(),
+            HOK_SHIM_BYTES
+        );
+    }
+
+    /// `refresh_all_shims` restores the session's scope flag afterwards.
+    #[test]
+    fn refresh_all_shims_restores_the_scope() {
+        let root = test_utils::tmpdir("shim_refresh_scope");
+        let session = test_utils::test_session(&root);
+        session.set_global(true);
+        let _ = refresh_all_shims(&session);
+        assert!(
+            session.is_global(),
+            "the caller's scope must survive the hook"
         );
     }
 }
