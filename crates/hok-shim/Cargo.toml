@@ -16,6 +16,12 @@ path = "src/bin/hok-shim.rs"
 name = "hok-shim-gui"
 path = "src/bin/hok-shim-gui.rs"
 
+# Test probe for the end-to-end argument-forwarding tests in tests/: it writes
+# the argv it received to a file. Never embedded or shipped.
+[[bin]]
+name = "argv-echo"
+path = "src/bin/argv-echo.rs"
+
 [dependencies]
 
 # `hok-shim` is a `no_std` Win32 FFI shim generator — unsafe is inherent.
