@@ -30,7 +30,7 @@ Updated: 2026-12-06
 | **C1** | 官方独有 config 键的**剩余**真缺口 1 个：`show_manifest`（`use_external_7zip` 已于 2026-10-11 判为有意偏离，见 §5；`autostash_on_conflict` 已于 2026-10-09 落地） | 以后 | 单独立案：`show_manifest` 属安装前交互（新增交互面）。入口仍是 `ConfigInner` 加字段 + `set()` match + `list_all` | [`scoop-gap-status.md`](../audit/scoop-gap-status.md) |
 | **MS1** | 安装态解析的**决策后果**仍静默（回落路径本身已于 2026-10-11 在 `cleanup` 可见化）：`load_install_state` 把坏清单当"未安装"、`maybe_fill_upgradable` 当"不可升级" | 以后 | 需要给共享解析器加失败通道并贯穿 `Session`，调用点跨 7+ 模块（health/info/list/session/manifest_source/sync_remove/query）⇒ 单独一条工作流；判据与已覆盖部分见 [`2026-10-11-manifest-parse-visibility.md`](../../devlog/2026-10-11-manifest-parse-visibility.md) | H3 会话记录（2026-10-11） |
 | **UP1** | 上游 hok 变更扫描（每季度 + 上游每次 release） | 下一批 | 触发：`git fetch --no-tags https://github.com/chawyehsu/hok.git main`，对比 `24421ea..FETCH_HEAD` 与 `git diff --stat`；只移植"确有价值的修复"，先过 `investigate-first` 报告再动手；已覆盖项与偏离理由见来源 | [`upstream-hok-resume-2026-10.md`](../../research/upstream-hok-resume-2026-10.md) |
-| **SH3** | shim 外围能力面：PE `Features:` 能力声明、`hok shim info -v` 的 body 版本/来源展示、`scoop shim update|alter` 等价子命令、shim 模板包（`shim` 配置 + auto refresh）、x86/arm64 模板 | 以后 | 触发：要做"比官方完整的 shim 管理面"。先定规模（只补 update/alter 还是整套模板包）；`Features:` 与 info 展示可独立先行 | [`shim-parity-2026-12.md`](../audit/shim-parity-2026-12.md) |
+| **SH3-A** | shim 架构模板余项：x86/arm64 内置模板（SH3 其余部分已于 `c6d0b87`/`788b392`/`0a12e79` 落地：PE `Features:` + `info -v`、`shim update|alter`、模板包与 auto refresh） | 以后 | 触发：要支持 32 位 Windows，或让 ARM64 上的 shim 原生运行。需要跨架构预构建产物（入库或构建脚本产出），先过 `investigate-first` 再定形态 | [`shim-parity-2026-12.md`](../audit/shim-parity-2026-12.md) §6 G3 |
 
 ## 3. 进行中
 

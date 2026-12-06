@@ -136,6 +136,27 @@ A malformed line (no `=`, or an empty key) is fatal:
 An invalid UTF-8 line or an empty `env:` / `env?:` / `env!:` name is reported
 and skipped; the target still starts.
 
+## Capability Declaration
+
+Both binaries carry a `VERSIONINFO` resource, which is where Scoop's
+`Get-ShimFeatures` reads a shim's self-description from:
+
+- `ProductVersion` — the body version (`hok-shim`'s crate version).
+- `Comments` — `Features: cwd env env-force expand dp0 elevate`, the
+  capabilities this body actually implements.
+
+`hok shim info -v` reads the same two fields (plus `FileVersion` as a
+fallback) out of the shim in front of it, so a replaced body is described by
+what it declares rather than by what hok expects. The list is deliberately
+honest: each flag corresponds to a shipped behaviour (`cwd`, `env`/`env?:`,
+`env!:`, `%ENV%` expansion, `%~dp0`, `elevate`), and Scoop's own reader
+resolves values only for the flags it finds.
+
+The resource is compiled by `build.rs` from `shim.rc.in` with `rc.exe` or
+`llvm-rc` (set `RC` to pick one explicitly). A body without a declaration is
+still a valid shim: `hok shim info -v` shows `unknown` for its version and
+features.
+
 ## Features
 
 - **Two variants** — console shim for console targets (shell waits, interactive
@@ -175,9 +196,10 @@ and skipped; the target still starts.
 | C# shim 0.1.1 | 181.2 ms | +144.0 ms | 14.5 KB |
 | Scoop develop 0.6.1 (default) | 204.1 ms | +166.9 ms | 25.0 KB |
 
-The size column is from the measured (SH1) build; SH2 diagnostics grew the
-release binary to 17.0 KB. hok-shim still has the **smallest native binary**
-(17.0 KB vs 25 KB for Scoop's current template and 70–160 KB for the
+The size column is from the measured (SH1) build; the SH2 diagnostics and the
+SH3 `VERSIONINFO` resource grew the release binary to 18.0 KB. hok-shim still
+has the **smallest native binary**
+(18.0 KB vs 25 KB for Scoop's current template and 70–160 KB for the
 third-party shims) and is the **fastest native shim** in this harness. The
 ~167 ms fixed cost measured for Scoop's 0.6.1 template has not been root-caused;
 it is visible for both `whoami.exe` and `cmd /c exit` targets, so it is
@@ -226,7 +248,8 @@ python scripts/benchmark_shims.py
 - Memory: no `alloc` crate; `.shim` field strings and the file are process-heap
   buffers sized to the data and freed on drop; the command line uses an inline
   1024-unit buffer for short lines and a heap buffer beyond that
-- Binary size: **13.5 KB** release build
+- Binary size: **18.0 KB** release build (17.0 KB before the `VERSIONINFO`
+  resource, which `hok shim info -v` reads)
 - Imported DLLs: `kernel32.dll` + `shell32.dll` (elevation only)
 - Ctrl+C forwarding via `SetConsoleCtrlHandler(ignore_ctrl_c, TRUE)` — real handler function returns TRUE, letting child process receive the signal via console inheritance
 
@@ -238,6 +261,10 @@ cargo build -p hok-shim --release
 
 The binaries are at `target/release/hok-shim.exe` (console) and
 `target/release/hok-shim-gui.exe` (GUI).
+
+`build.rs` compiles `shim.rc.in` into each binary, so a resource compiler must
+be reachable: `rc.exe` (MSVC) or `llvm-rc`, discovered on `PATH`; set `RC` to
+point at one explicitly.
 
 ## Embedding
 

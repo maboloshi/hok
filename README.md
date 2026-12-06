@@ -21,8 +21,10 @@
 
 ## Install
 
-> Requirements: Windows, Git, Rust. The first build must produce the shim binary first
-> (`crates/libscoop/build.rs` embeds it), so build the workspace as a whole.
+> Requirements: Windows, Git, Rust, and a resource compiler on `PATH` for the shim's
+> `VERSIONINFO` (the MSVC toolchain's `rc.exe`, or `llvm-rc`; set `$RC` to override).
+> The first build must produce the shim binary first (`crates/libscoop/build.rs`
+> embeds it), so build the workspace as a whole.
 
 ```sh
 git clone https://github.com/maboloshi/hok
@@ -74,7 +76,7 @@ Subcommands:
   prefix            Show the directory where a package is installed
   reinstall         Reinstall a package
   search            Search available package(s)
-  shim              List or inspect shims
+shim              Add, remove, list, inspect, alter or update shims
   status            Show the status of all installed apps
   reset             Reset an app to resolve conflicts (reapply shims, shortcuts, post_install)
   unhold            Unhold package(s) to enable changes
@@ -188,6 +190,8 @@ store yet).
 | `proxy` | string | `none` (unset) | Proxy: `none` \| `default` \| `currentuser` \| `[username:password@]host:port` |
 | `root_path` | path | `$SCOOP` or `~/scoop` | Scoop root directory |
 | `script_engine` | bool | `false` | Reuse one resident `pwsh` process for package scripts |
+| `shim` | string | *(empty)* | Package that supplies the shim body (`<apps>/<pkg>/current/shim.exe`); empty uses the built-in body |
+| `shim_auto_refresh` | bool | `true` | Apply a new `shim` template to existing shims immediately (otherwise run `hok shim update`) |
 | `use_git_history` | bool | `true` | Resolve historical manifests through the bucket's git history |
 | `use_isolated_path` | bool\|string | *(empty)* | Store apps' PATH entries in a dedicated env var (`SCOOP_PATH` by default) |
 | `use_sqlite_cache` | bool | `false` | Use SQLite database for manifest caching (Scoop-compatible schema) |
