@@ -67,6 +67,12 @@ Values may be wrapped in double quotes (e.g. `path = "C:\Program Files\app.exe"`
 
 User-provided runtime arguments are appended after those defined in `args`. For example, with `args = --verbose` in `.shim` and running `app.exe --output file`, the target receives `--verbose --output file`.
 
+The user's arguments are forwarded verbatim and at their full length — the
+command line is sized to the data, not to a fixed buffer. The only limit is
+Windows' own `CreateProcessW` ceiling of 32767 UTF-16 units (terminating NUL
+included); a longer command line is truncated there and reported on stderr
+instead of failing silently.
+
 ### Environment Variables
 
 Any line whose key is not `path`, `args`, `cwd`, `workdir`, `elevate`, or `runas` is treated as an environment variable override for the child process. Keys are case-insensitive (handled via `SetEnvironmentVariableW`).
@@ -96,6 +102,9 @@ The shim waits for the child process to finish and forwards its exit code. If th
 - **Ctrl+C forwarding** — Ignores Ctrl+C in the shim so the child receives it
 - **`.shim` parsing** — Parses `path`, `args`, `cwd`, `elevate`, and environment variable overrides
 - **`~\\..\\` resolution** — Resolves relative paths against the shim's location
+- **Full-length argument forwarding** — the command line is sized to the
+  arguments (stack for short lines, process heap beyond 1024 units), up to the
+  Windows limit
 
 ## Performance
 
@@ -109,13 +118,13 @@ Benchmarked with `C:\Windows\System32\whoami.exe` (console) via Python `subproce
 | Implementation | Mean | Extra vs Direct | Size |
 |---------------|------|----------------:|-----:|
 | Direct (no shim) | 29.7 ms | — | — |
-| **hok-shim (no_std)** | **51.7 ms** | **+22.0 ms** | **10 KB** 🥇 |
+| **hok-shim (no_std)** | **51.7 ms** | **+22.0 ms** | **12 KB** 🥇 |
 | Rust (upstream) | 54.9 ms | +24.7 ms | 121 KB |
 | Zig (upstream) | 53.9 ms | +23.7 ms | 71 KB |
 | C++ (upstream) | 56.9 ms | +26.6 ms | 158 KB |
 | C# (upstream) | 107.3 ms | +77.0 ms | 14 KB |
 
-hok-shim has the **smallest binary** (10 KB, 7–16× smaller than other native shims) and **competitive speed** (+22 ms overhead vs +24–27 ms for Rust/Zig/C++). All native shims perform similarly — the bottleneck is CreateProcessW, not shim logic.
+hok-shim has the **smallest binary** (12 KB, 6–13× smaller than other native shims) and **competitive speed** (+22 ms overhead vs +24–27 ms for Rust/Zig/C++). All native shims perform similarly — the bottleneck is CreateProcessW, not shim logic.
 
 Key optimization: `AttachConsole` for console targets avoids Windows allocating a new console (~400ms penalty) when a GUI-subsystem shim starts a console child.
 
@@ -160,8 +169,10 @@ python scripts/benchmark_shims.py
 
 - Language: Rust (`#![no_std]`, `#![no_main]`)
 - Dependencies: **zero** — all raw Win32 FFI via `extern "system"`
-- Memory: fully stack-allocated (no heap, no `alloc`)
-- Binary size: **10 KB** release build (fully spec-compliant)
+- Memory: no `alloc` crate; short-lived fixed buffers on the stack, plus a
+  process-heap command-line buffer only when the arguments exceed 1024 UTF-16
+  units
+- Binary size: **12 KB** release build (fully spec-compliant)
 - Imported DLLs: `kernel32.dll` + `shell32.dll` (elevation only)
 - Ctrl+C forwarding via `SetConsoleCtrlHandler(ignore_ctrl_c, TRUE)` — real handler function returns TRUE, letting child process receive the signal via console inheritance
 

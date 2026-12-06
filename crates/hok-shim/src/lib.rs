@@ -1,4 +1,4 @@
-//! hok-shim — Shim launcher for hok (no_std, no alloc, fixed buffers).
+//! hok-shim — Shim launcher for hok (no_std, no alloc).
 //!
 //! Fully conformant with the Scoop Shim File Format specification:
 //! https://github.com/ScoopInstaller/Shim
@@ -159,6 +159,9 @@ unsafe extern "system" {
     ) -> i32;
     fn ResumeThread(hThread: isize) -> u32;
     fn GetLastError() -> u32;
+    fn GetProcessHeap() -> isize;
+    fn HeapAlloc(hHeap: isize, dwFlags: u32, dwBytes: usize) -> *mut u8;
+    fn HeapFree(hHeap: isize, dwFlags: u32, lpMem: *mut u8) -> i32;
 }
 
 #[link(name = "shell32")]
@@ -169,6 +172,12 @@ unsafe extern "system" {
 // ── Constants ──────────────────────────────────────────────────────────
 
 const MAX_U16: usize = 512;
+/// Longest command line Windows accepts, in UTF-16 units including the
+/// terminating NUL (`CreateProcessW`'s documented `lpCommandLine` limit).
+const CMDLINE_MAX_U16: usize = 32767;
+/// Command lines shorter than this are assembled in an inline stack buffer;
+/// longer ones get a heap buffer sized to the data.
+const CMDLINE_STACK_U16: usize = 1024;
 const EVARS_MAX: usize = 8;
 const FILE_BUF: usize = 4096;
 const GENERIC_READ: u32 = 0x8000_0000;
@@ -280,29 +289,32 @@ unsafe fn u16_to_buf(ptr: *const u16) -> U16Buf {
     }
 }
 
-/// Skip argv[0] from a command line string. Returns everything after the
-/// first argument (argv[0] can be quoted or unquoted).
-unsafe fn skip_argv0(cmd: *mut u16) -> U16Buf {
-    unsafe {
-        let mut p = 0usize;
-        if *cmd.add(p) == b'"' as u16 {
-            p += 1;
-            while *cmd.add(p) != 0 && *cmd.add(p) != b'"' as u16 {
-                p += 1;
-            }
-            if *cmd.add(p) == b'"' as u16 {
-                p += 1;
-            }
-        } else {
-            while *cmd.add(p) != 0 && *cmd.add(p) != b' ' as u16 {
-                p += 1;
-            }
-        }
-        while *cmd.add(p) == b' ' as u16 {
+/// Skip argv[0] in a command line and return the remaining arguments.
+///
+/// argv[0] can be quoted or unquoted. The returned slice borrows the input
+/// (the process command line), so the argument tail keeps its real length —
+/// there is no copy and no fixed cap that could cut an argument in half.
+fn skip_argv0(cmd: &[u16]) -> &[u16] {
+    let quote = b'"' as u16;
+    let space = b' ' as u16;
+    let mut p = 0usize;
+    if cmd.first() == Some(&quote) {
+        p += 1;
+        while p < cmd.len() && cmd[p] != quote {
             p += 1;
         }
-        u16_to_buf(cmd.add(p))
+        if p < cmd.len() {
+            p += 1; // closing quote
+        }
+    } else {
+        while p < cmd.len() && cmd[p] != space {
+            p += 1;
+        }
     }
+    while p < cmd.len() && cmd[p] == space {
+        p += 1;
+    }
+    &cmd[p..]
 }
 
 /// Case-insensitive comparison of two ASCII byte slices.
@@ -710,75 +722,190 @@ unsafe fn create_job() -> isize {
 
 // ── Command line building ─────────────────────────────────────────────
 
-/// Build `{quoted_path} {shim_args} {user_tail}` with proper quoting.
-unsafe fn build_cmdline(
-    path: &U16Buf,
-    shim_args: &U16Buf,
-    user_tail: &U16Buf,
-    out: &mut [u16; MAX_U16 * 4],
-) -> usize {
+/// Trim a UTF-16 slice at its first NUL, if any.
+fn trim_nul(s: &[u16]) -> &[u16] {
+    match s.iter().position(|&c| c == 0) {
+        Some(n) => &s[..n],
+        None => s,
+    }
+}
+
+/// Append one unit, leaving room for the terminating NUL.
+fn push_u16(buf: &mut [u16], pos: &mut usize, c: u16) {
+    if *pos < buf.len() - 1 {
+        buf[*pos] = c;
+        *pos += 1;
+    }
+}
+
+/// Length of the quoted `path` part, in UTF-16 units.
+fn quoted_path_len(path: &[u16]) -> usize {
+    let mut n = path.len();
+    // Embedded quotes are escaped with a backslash.
+    n += path.iter().filter(|&&c| c == b'"' as u16).count();
+    if path.contains(&(b' ' as u16)) {
+        n += 2; // surrounding quotes
+    }
+    n
+}
+
+/// Length of `{quoted_path} {shim_args} {user_tail}`, in UTF-16 units and
+/// excluding the terminating NUL.
+fn cmdline_len(path: &[u16], shim_args: &[u16], user_tail: &[u16]) -> usize {
+    let mut n = quoted_path_len(path);
+    if !shim_args.is_empty() {
+        n += 1 + shim_args.len();
+    }
+    if !user_tail.is_empty() {
+        n += 1 + user_tail.len();
+    }
+    n
+}
+
+/// Write `{quoted_path} {shim_args} {user_tail}` into `buf`, terminating it
+/// with a NUL. Returns the number of units written (excluding the NUL); compare
+/// against [`cmdline_len`] to detect a buffer that was too small.
+fn write_cmdline(buf: &mut [u16], path: &[u16], shim_args: &[u16], user_tail: &[u16]) -> usize {
     let mut pos = 0usize;
-    let max = MAX_U16 * 4 - 4;
-
-    // Quote path
-    let ps = path.slice();
-    let needs_q = ps.contains(&(b' ' as u16));
+    let needs_q = path.contains(&(b' ' as u16));
     if needs_q {
-        out[pos] = b'"' as u16;
-        pos += 1;
+        push_u16(buf, &mut pos, b'"' as u16);
     }
-    for &c in ps.iter() {
-        if pos >= max {
-            break;
-        }
+    for &c in path {
         if c == b'"' as u16 {
-            out[pos] = b'\\' as u16;
-            pos += 1;
+            push_u16(buf, &mut pos, b'\\' as u16);
         }
-        out[pos] = c;
-        pos += 1;
+        push_u16(buf, &mut pos, c);
     }
     if needs_q {
-        out[pos] = b'"' as u16;
-        pos += 1;
+        push_u16(buf, &mut pos, b'"' as u16);
     }
-
-    // Shim args
-    let a_slice = shim_args.slice();
-    if !a_slice.is_empty() && a_slice[0] != 0 {
-        out[pos] = b' ' as u16;
-        pos += 1;
-        for &c in a_slice.iter() {
-            if pos >= max {
-                break;
-            }
-            if c == 0 {
-                break;
-            }
-            out[pos] = c;
-            pos += 1;
+    if !shim_args.is_empty() {
+        push_u16(buf, &mut pos, b' ' as u16);
+        for &c in shim_args {
+            push_u16(buf, &mut pos, c);
         }
     }
-
-    // User args (tail after argv[0], appended as-is)
-    let ut = user_tail.slice();
-    if !ut.is_empty() && ut[0] != 0 {
-        out[pos] = b' ' as u16;
-        pos += 1;
-        for &c in ut.iter() {
-            if pos >= max {
-                break;
-            }
-            if c == 0 {
-                break;
-            }
-            out[pos] = c;
-            pos += 1;
+    if !user_tail.is_empty() {
+        push_u16(buf, &mut pos, b' ' as u16);
+        for &c in user_tail {
+            push_u16(buf, &mut pos, c);
         }
     }
-
-    out[pos] = 0;
     pos
+}
+
+/// A writable, NUL-terminated command line for `CreateProcessW` /
+/// `ShellExecuteExW`.
+///
+/// Windows requires a mutable buffer (the APIs may rewrite it in place), so the
+/// line is assembled into memory the shim owns. Its size is driven by the
+/// arguments — a fixed cap would silently cut a long argument in half — using
+/// an inline buffer for common short lines and a heap buffer sized to the data
+/// beyond that. `CMDLINE_MAX_U16` is the real Windows limit; a longer line is
+/// truncated with a stderr warning instead of being dropped silently.
+struct CmdLine {
+    stack: [u16; CMDLINE_STACK_U16],
+    heap: *mut u16,
+    len: usize,
+}
+
+impl CmdLine {
+    /// Build `{quoted_path} {shim_args} {user_tail}`.
+    ///
+    /// `user_tail` is argv[1..] borrowed from the process command line (see
+    /// [`skip_argv0`]) and is forwarded verbatim.
+    ///
+    /// # Safety
+    ///
+    /// Allocates from the process heap; the allocation is owned by the returned
+    /// value and released when it is dropped.
+    unsafe fn build(path: &U16Buf, shim_args: &U16Buf, user_tail: &[u16]) -> Self {
+        let path = trim_nul(path.slice());
+        let shim_args = trim_nul(shim_args.slice());
+        let user_tail = trim_nul(user_tail);
+        let required = cmdline_len(path, shim_args, user_tail);
+
+        let mut line = CmdLine {
+            stack: [0; CMDLINE_STACK_U16],
+            heap: core::ptr::null_mut(),
+            len: 0,
+        };
+        let mut warning: &[u8] = b"";
+
+        // Capacity for the content, excluding the terminating NUL.
+        let cap;
+        if required < CMDLINE_STACK_U16 {
+            cap = CMDLINE_STACK_U16 - 1;
+        } else {
+            let units = required.min(CMDLINE_MAX_U16 - 1) + 1;
+            // SAFETY: plain process-heap allocation of `units` UTF-16 units.
+            let heap =
+                unsafe { HeapAlloc(GetProcessHeap(), 0, units * core::mem::size_of::<u16>()) }
+                    as *mut u16;
+            if heap.is_null() {
+                cap = CMDLINE_STACK_U16 - 1;
+                warning = b"shim: out of memory; command line truncated\n";
+            } else {
+                line.heap = heap;
+                cap = units - 1;
+            }
+        }
+
+        let buf: &mut [u16] = if line.heap.is_null() {
+            &mut line.stack[..]
+        } else {
+            // SAFETY: `line.heap` was just allocated with `cap + 1` units.
+            unsafe { core::slice::from_raw_parts_mut(line.heap, cap + 1) }
+        };
+        let written = write_cmdline(buf, path, shim_args, user_tail);
+        let mut len = written;
+        if written < required {
+            // Truncated at the Windows limit. Never split a surrogate pair —
+            // a lone high surrogate would be an invalid argument unit.
+            if len > 0 && (0xD800..=0xDBFF).contains(&buf[len - 1]) {
+                len -= 1;
+            }
+            if warning.is_empty() {
+                warning = b"shim: command line exceeds 32766 UTF-16 units; arguments truncated\n";
+            }
+        }
+        buf[len] = 0;
+        line.len = len;
+        if !warning.is_empty() {
+            // SAFETY: `warning` is a static byte string.
+            unsafe { write_stderr(warning) };
+        }
+        line
+    }
+
+    fn ptr(&self) -> *const u16 {
+        if self.heap.is_null() {
+            self.stack.as_ptr()
+        } else {
+            self.heap
+        }
+    }
+
+    fn mut_ptr(&mut self) -> *mut u16 {
+        if self.heap.is_null() {
+            self.stack.as_mut_ptr()
+        } else {
+            self.heap
+        }
+    }
+}
+
+impl Drop for CmdLine {
+    fn drop(&mut self) {
+        if !self.heap.is_null() {
+            // SAFETY: allocated by `CmdLine::build` from the process heap and
+            // freed exactly once, here.
+            unsafe {
+                HeapFree(GetProcessHeap(), 0, self.heap as *mut u8);
+            }
+        }
+    }
 }
 
 // ── Process creation ──────────────────────────────────────────────────
@@ -786,24 +913,20 @@ unsafe fn build_cmdline(
 unsafe fn spawn(
     path: &U16Buf,
     args: &U16Buf,
-    user_tail: &U16Buf,
+    user_tail: &[u16],
     cwd: &U16Buf,
     elevate_req: bool,
 ) -> (isize, bool) {
     unsafe {
-        let mut cmdline_buf = [0u16; MAX_U16 * 4];
-        build_cmdline(path, args, user_tail, &mut cmdline_buf);
-
         if elevate_req {
             return (NULL_HANDLE, true);
         }
 
+        let mut cmdline = CmdLine::build(path, args, user_tail);
+
         let mut si: [u8; 104] = [0u8; 104];
         *(si.as_mut_ptr() as *mut u32) = 104;
         let mut pi: [u8; 24] = [0u8; 24];
-
-        // Build a mutable command line for CreateProcessW
-        let mut cmd_mut = cmdline_buf;
 
         let cwd_ptr = if cwd.len > 0 {
             cwd.ptr()
@@ -813,7 +936,7 @@ unsafe fn spawn(
 
         let r = CreateProcessW(
             core::ptr::null(),
-            cmd_mut.as_mut_ptr(),
+            cmdline.mut_ptr(),
             core::ptr::null(),
             core::ptr::null(),
             1,
@@ -841,7 +964,7 @@ unsafe fn spawn(
 
 /// Launch with elevation via ShellExecuteExW and wait for exit.
 /// Returns the child's exit code.
-unsafe fn do_elevate(path: &U16Buf, args: &U16Buf, user_tail: &U16Buf, cwd: &U16Buf) -> u32 {
+unsafe fn do_elevate(path: &U16Buf, args: &U16Buf, user_tail: &[u16], cwd: &U16Buf) -> u32 {
     unsafe {
         let verb: &[u16] = &[
             b'r' as u16,
@@ -852,8 +975,9 @@ unsafe fn do_elevate(path: &U16Buf, args: &U16Buf, user_tail: &U16Buf, cwd: &U16
             0,
         ];
         let verb_buf = U16Buf::from_slice(verb);
-        let mut cmdline = [0u16; MAX_U16 * 4];
-        build_cmdline(path, args, user_tail, &mut cmdline);
+        // `lpParameters` is read by ShellExecuteExW during the call; the buffer
+        // stays alive until this function returns.
+        let cmdline = CmdLine::build(path, args, user_tail);
         let cwd_ptr = if cwd.len > 0 {
             cwd.ptr()
         } else {
@@ -888,7 +1012,7 @@ unsafe fn do_elevate(path: &U16Buf, args: &U16Buf, user_tail: &U16Buf, cwd: &U16
             hwnd: 0,
             lpVerb: verb_buf.ptr(),
             lpFile: path.ptr(),
-            lpParameters: cmdline.as_ptr(),
+            lpParameters: cmdline.ptr(),
             lpDirectory: cwd_ptr,
             nShow: 1,
             hInstApp: 0,
@@ -1024,9 +1148,18 @@ pub unsafe fn entry() -> i32 {
         }
 
         // ── Get user command-line arguments ──────────────────────────
-        // Skip argv[0] (shim's own path); return everything else as-is.
-        let user_tail = skip_argv0(GetCommandLineW());
-        let has_user_args = user_tail.len > 0;
+        // Skip argv[0] (the shim's own path) and forward everything else as-is.
+        // The tail borrows the process command line, so its length is whatever
+        // the user typed — no copy, no fixed cap.
+        //
+        // SAFETY: `GetCommandLineW` returns a NUL-terminated string that stays
+        // valid for the lifetime of the process; the scan is bounded by the
+        // Windows command-line limit.
+        let cmd_ptr = GetCommandLineW();
+        let cmd_len = u16_strlen(cmd_ptr, CMDLINE_MAX_U16);
+        let process_cmdline = core::slice::from_raw_parts(cmd_ptr, cmd_len);
+        let user_tail = skip_argv0(process_cmdline);
+        let has_user_args = !user_tail.is_empty();
 
         // ── Set environment variable overrides ──────────────────────
         for i in 0..env_count {
@@ -1052,9 +1185,9 @@ pub unsafe fn entry() -> i32 {
         let job = create_job();
 
         // ── Launch ─────────────────────────────────────────────────
-        let (proc_h, needs_elevate) = spawn(&target_exp, &args_exp, &user_tail, &cwd_exp, elevate);
+        let (proc_h, needs_elevate) = spawn(&target_exp, &args_exp, user_tail, &cwd_exp, elevate);
         if needs_elevate {
-            return do_elevate(&target_exp, &args_exp, &user_tail, &cwd_exp) as i32;
+            return do_elevate(&target_exp, &args_exp, user_tail, &cwd_exp) as i32;
         }
         if proc_h == NULL_HANDLE {
             return 1;
@@ -1283,6 +1416,112 @@ mod tests {
     fn utf16(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()
     }
+    fn u16_slice_to_string(s: &[u16]) -> String {
+        String::from_utf16_lossy(s)
+    }
+    /// The command line a `CmdLine` built, as a `String` (test inputs are
+    /// all ASCII or well-formed UTF-16).
+    fn cmdline_string(line: &CmdLine) -> String {
+        unsafe { u16_slice_to_string(core::slice::from_raw_parts(line.ptr(), line.len)) }
+    }
+    fn repeat_u16(c: u8, n: usize) -> Vec<u16> {
+        core::iter::repeat_n(c as u16, n).collect()
+    }
+
+    #[test]
+    fn test_skip_argv0_unquoted() {
+        let cmd = utf16(r"C:\Scoop\shims\gh.exe api -f query=x");
+        assert_eq!(u16_slice_to_string(skip_argv0(&cmd)), "api -f query=x");
+    }
+    #[test]
+    fn test_skip_argv0_quoted() {
+        let cmd = utf16(r#""C:\Program Files\app.exe" --flag"#);
+        assert_eq!(u16_slice_to_string(skip_argv0(&cmd)), "--flag");
+    }
+    #[test]
+    fn test_skip_argv0_no_args() {
+        assert!(skip_argv0(&utf16(r"C:\Scoop\shims\gh.exe")).is_empty());
+    }
+    #[test]
+    fn test_skip_argv0_keeps_long_tail() {
+        // The old fixed 512-unit buffer cut this at 511.
+        let mut cmd = utf16("shim.exe ");
+        cmd.extend(repeat_u16(b'x', 4000));
+        assert_eq!(skip_argv0(&cmd).len(), 4000);
+    }
+
+    #[test]
+    fn test_cmdline_short_fits_stack() {
+        let path = U16Buf::from_slice(&utf16(r"C:\apps\7z.exe"));
+        let args = U16Buf::from_slice(&utf16("--yes"));
+        let tail = utf16("--output file.txt");
+        let line = unsafe { CmdLine::build(&path, &args, &tail) };
+        assert!(line.heap.is_null());
+        assert_eq!(
+            cmdline_string(&line),
+            r"C:\apps\7z.exe --yes --output file.txt"
+        );
+    }
+    #[test]
+    fn test_cmdline_quotes_path_with_space() {
+        let path = U16Buf::from_slice(&utf16(r"C:\Program Files\app.exe"));
+        let args = U16Buf::new();
+        let tail = utf16("--flag");
+        let line = unsafe { CmdLine::build(&path, &args, &tail) };
+        assert_eq!(
+            cmdline_string(&line),
+            r#""C:\Program Files\app.exe" --flag"#
+        );
+    }
+    #[test]
+    fn test_cmdline_long_tail_uses_heap_and_keeps_everything() {
+        let path = U16Buf::from_slice(&utf16(r"C:\Scoop\shims\gh.exe"));
+        let args = U16Buf::new();
+        let mut tail = utf16("api graphql -f query=");
+        tail.extend(repeat_u16(b'a', 5000));
+        let line = unsafe { CmdLine::build(&path, &args, &tail) };
+        assert!(!line.heap.is_null(), "long line should come from the heap");
+        let mut expected = String::from(r"C:\Scoop\shims\gh.exe ");
+        expected.push_str(&u16_slice_to_string(&tail));
+        assert_eq!(line.len, expected.encode_utf16().count());
+        assert_eq!(cmdline_string(&line), expected);
+    }
+    #[test]
+    fn test_cmdline_boundary_lengths_are_not_cut() {
+        // The two former cliffs: 511 (argument copy) and 2044 (output buffer).
+        for n in [511usize, 512, 2043, 2044, 2045, 4096] {
+            let path = U16Buf::from_slice(&utf16(r"C:\x.exe"));
+            let args = U16Buf::new();
+            let tail = repeat_u16(b'a', n);
+            let line = unsafe { CmdLine::build(&path, &args, &tail) };
+            assert_eq!(line.len, 8 + 1 + n, "tail of {n} units was cut");
+            assert!(cmdline_string(&line).ends_with(&u16_slice_to_string(&tail)));
+        }
+    }
+    #[test]
+    fn test_cmdline_truncates_at_windows_limit() {
+        let path = U16Buf::from_slice(&utf16(r"C:\x.exe"));
+        let args = U16Buf::new();
+        let tail = repeat_u16(b'a', 40000);
+        let line = unsafe { CmdLine::build(&path, &args, &tail) };
+        assert_eq!(line.len, CMDLINE_MAX_U16 - 1);
+        assert!(cmdline_string(&line).ends_with('a'));
+    }
+    #[test]
+    fn test_cmdline_truncation_keeps_surrogate_pair_whole() {
+        let path = U16Buf::from_slice(&utf16(r"C:\x.exe"));
+        let args = U16Buf::new();
+        // path (8) + one space = 9 units, so the 32757th tail unit lands on
+        // the last free slot; make it the high half of a surrogate pair.
+        let mut tail = repeat_u16(b'a', 32756);
+        tail.push(0xD83D);
+        tail.push(0xDE00);
+        tail.extend(repeat_u16(b'b', 10));
+        let line = unsafe { CmdLine::build(&path, &args, &tail) };
+        assert_eq!(line.len, CMDLINE_MAX_U16 - 2);
+        assert_eq!(cmdline_string(&line).chars().next_back(), Some('a'));
+    }
+
     fn u16_to_string(b: &U16Buf) -> String {
         let slice = b.slice();
         String::from_utf16_lossy(slice)

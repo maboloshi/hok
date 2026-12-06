@@ -150,7 +150,7 @@ enum variant and match arm. The command count and list live in `src/cmd/` (`hok 
 | **Session as handle** | `Session` holds only long-lived state (config, event bus). Operation state is ephemeral, keeping `Session` lightweight and reusable. |
 | **Config fallback chain** | Tries known config paths in order; if all fail, creates a default config and emits a warning event. Graceful degradation. |
 | **Auto-discovered commands** | `build.rs` scans `src/cmd/` and generates the `mod` declarations, removing a whole class of merge conflicts. |
-| **Shim as a separate crate** | `hok-shim` is standalone (`no_std`, fixed buffers, Win32 FFI) so shim generation can be reused without the full dependency tree. |
+| **Shim as a separate crate** | `hok-shim` is standalone (`no_std`, stack buffers with a process-heap command line, Win32 FFI) so shim generation can be reused without the full dependency tree. |
 | **Deny-by-default `unsafe`** | `unsafe_code = deny` crate-wide; the only exemptions are the `no_std` Win32 shim and the small FFI modules (`libscoop::internal::os`, `libscoop::permission`). Every `unsafe` is audited and classified. |
 
 ## Building, Testing and Releasing
