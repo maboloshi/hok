@@ -269,6 +269,17 @@ cmd:
   shim_field_alternatives: "Alternatives"
   shim_field_is_global: "IsGlobal"
   shim_field_is_hidden: "IsHidden"
+  shim_no_alternatives: "No alternatives of %{name} found."
+  shim_alternatives_of: "Alternatives of '%{name}':"
+  shim_alter_cancelled: "no selection was made; the shim is unchanged"
+  shim_already_from: "%{name} is already from %{source}, nothing changed."
+  shim_using_from: "Use %{name} from %{app} as default"
+  shim_alter_done: "Done."
+  shim_other_scope_alter: "a %{scope} shim exists; run '%{cmd}' to alternate its source"
+  shim_updating: "Updating shim(s)"
+  shim_update_done: "Done."
+  shim_update_skipped: "Skipped %{count} shim(s): %{names}"
+  shim_update_retry: "Run 'hok shim update <shim(s)>' again to retry."
   missing_checkver_scan: "Scanned %{total} manifests: %{missing} missing checkver, %{noauto} missing autoupdate, %{unparsable} unparsable."
   missing_checkver_all: "All manifests have checkver and autoupdate."
   home_not_found: "Could not find package named '%{query}'."
@@ -889,6 +900,8 @@ cli_help:
                                                 shims created by an app manifest)
         hok shim list [<regex_pattern>...]      list all shims or matching shims
         hok shim info <name>                    show a shim's information
+        hok shim alter <name>                   switch the shim to another provider
+        hok shim update [<name>...]             refresh the shim bodies
 
       -g/--global may appear anywhere before `--`, so `hok shim -g list` and
       `hok shim list -g` are the same command listing only global shims.
@@ -909,6 +922,10 @@ cli_help:
       list.patterns: Regex pattern(s) to filter by
       info: Show shim information for a specific app
       info.name: Shim name
+      alter: Alternate a shim's target source
+      alter.name: Shim name
+      update: Update the shim bodies
+      update.names: Shim name(s) to update (all shims when omitted)
   status:
     about: Show the status of all installed apps
     args:

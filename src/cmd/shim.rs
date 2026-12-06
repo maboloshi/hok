@@ -3,7 +3,7 @@
 use clap::{ArgAction, Parser, Subcommand};
 use libscoop::{
     Session, ShimDetails, ShimInfo, add_custom, list_shim_info, remove_by_name, shim_details,
-    shim_file,
+    shim_file, shim_info,
 };
 
 use crate::format::{pad_visual, visual_width};
@@ -59,6 +59,17 @@ pub enum Command {
     Info {
         /// Shim name
         name: String,
+    },
+    /// Alternate a shim's target source
+    Alter {
+        /// Shim name
+        name: String,
+    },
+    /// Update the shim bodies
+    Update {
+        /// Shim name(s) to update (all shims when omitted)
+        #[arg(action = ArgAction::Append)]
+        names: Vec<String>,
     },
 }
 
@@ -155,48 +166,125 @@ pub async fn execute(args: Args, session: &Session) -> Result<()> {
             }
         }
         Command::Info { name } => {
-            // Upstream `Get-ShimPath` describes one shim: the `.shim` metadata
-            // file, else the `.ps1` script shim (`libexec/scoop-shim.ps1:83-90`);
-            // hok additionally accepts the other variants it can generate.
-            let Some(path) = shim_file(session, &name) else {
-                output::err(hok_i18n::t!("cmd.shim_not_found", name = name));
-                // Scoop splits the two not-found outcomes: a shim that exists
-                // in the *other* scope exits 2 with a hint on how to ask for
-                // it, a shim that exists nowhere exits 3
-                // (`libexec/scoop-shim.ps1:169-183`).
-                let wanted_global = args.global;
-                session.set_global(!wanted_global);
-                let other = shim_file(session, &name);
-                session.set_global(wanted_global);
-                if other.is_none() {
-                    return Err(crate::ExitCode(3).into());
-                }
-                let scope = if wanted_global {
-                    hok_i18n::t!("cmd.shim_scope_local")
-                } else {
-                    hok_i18n::t!("cmd.shim_scope_global")
-                };
-                let hint = if wanted_global {
-                    format!("hok shim info {name}")
-                } else {
-                    format!("hok shim info {name} --global")
-                };
-                output::info(hok_i18n::t!(
-                    "cmd.shim_other_scope",
-                    scope = scope,
-                    cmd = hint
-                ));
-                return Err(crate::ExitCode(2).into());
-            };
+            let path = locate_shim(session, &name, args.global, "info")?;
             // `-v` is the binary's global verbosity flag (upstream spells the
             // same intent as `scoop shim info <name> -v`), so the detailed body
             // block keys off the shared switch rather than a second `-v` this
             // subcommand cannot own.
             render_details(&shim_details(session, &path, output::show_steps()));
         }
+        Command::Alter { name } => {
+            let path = locate_shim(session, &name, args.global, "alter")?;
+            let info = shim_info(session, &path);
+            let alternatives = info.alternatives.split_whitespace().collect::<Vec<_>>();
+            // Upstream needs at least the current source plus one alternative.
+            if alternatives.len() < 2 {
+                output::err(hok_i18n::t!("cmd.shim_no_alternatives", name = name));
+                return Err(crate::ExitCode(2).into());
+            }
+            output::info(hok_i18n::t!("cmd.shim_alternatives_of", name = name));
+            for (index, alternative) in alternatives.iter().enumerate() {
+                output::named(format!("{index}."), alternative);
+            }
+            let Some(selected) = output::prompt_select(alternatives.len()) else {
+                return Err(anyhow::anyhow!(hok_i18n::t!("cmd.shim_alter_cancelled")));
+            };
+            let new_app = alternatives[selected];
+            match libscoop::alter_shim(session, &path, new_app)? {
+                libscoop::AlterOutcome::Unchanged { source } => {
+                    output::info(hok_i18n::t!(
+                        "cmd.shim_already_from",
+                        name = name,
+                        source = source
+                    ));
+                }
+                libscoop::AlterOutcome::Switched { new_app, .. } => {
+                    output::progress(
+                        hok_i18n::t!("cmd.shim_using_from", name = name, app = new_app),
+                        "",
+                    );
+                    output::done(hok_i18n::t!("cmd.shim_alter_done"));
+                }
+            }
+        }
+        Command::Update { names } => {
+            // Upstream updates the local scope, plus the global one when it is
+            // already elevated; `-g` asks for the global scope alone.
+            let scopes = if args.global {
+                vec![true]
+            } else if session.is_admin() {
+                vec![false, true]
+            } else {
+                vec![false]
+            };
+            let mut skipped = Vec::new();
+            for scope in scopes {
+                session.set_global(scope);
+                let scope_label = if scope {
+                    hok_i18n::t!("cmd.shim_scope_global")
+                } else {
+                    hok_i18n::t!("cmd.shim_scope_local")
+                };
+                let detail = if names.is_empty() {
+                    format!("({scope_label})")
+                } else {
+                    format!("({scope_label}) for {}", names.join(", "))
+                };
+                output::progress(hok_i18n::t!("cmd.shim_updating"), detail);
+                let report = libscoop::update_shims(session, &names)?;
+                output::done(hok_i18n::t!("cmd.shim_update_done"));
+                skipped = report.skipped;
+            }
+            if !skipped.is_empty() {
+                output::warn(hok_i18n::t!(
+                    "cmd.shim_update_skipped",
+                    count = skipped.len(),
+                    names = skipped.join(", ")
+                ));
+                output::warn(hok_i18n::t!("cmd.shim_update_retry"));
+            }
+        }
     }
 
     Ok(())
+}
+
+/// Resolve a shim for `info`/`alter`, reproducing upstream's two not-found
+/// outcomes: a shim that exists in the *other* scope exits 2 with a scope hint,
+/// a shim that exists nowhere exits 3.
+fn locate_shim(
+    session: &Session,
+    name: &str,
+    global: bool,
+    verb: &str,
+) -> crate::Result<std::path::PathBuf> {
+    // Upstream `Get-ShimFile` looks at the `.shim` metadata file first, then a
+    // `.ps1` script shim; hok additionally accepts the other variants it can
+    // generate.
+    if let Some(path) = shim_file(session, name) {
+        return Ok(path);
+    }
+    output::err(hok_i18n::t!("cmd.shim_not_found", name = name));
+    session.set_global(!global);
+    let other = shim_file(session, name);
+    session.set_global(global);
+    if other.is_none() {
+        return Err(crate::ExitCode(3).into());
+    }
+    let scope = if global {
+        hok_i18n::t!("cmd.shim_scope_local")
+    } else {
+        hok_i18n::t!("cmd.shim_scope_global")
+    };
+    let flag = if global { "" } else { " --global" };
+    let hint = format!("hok shim {verb} {name}{flag}");
+    let hint = if verb == "alter" {
+        hok_i18n::t!("cmd.shim_other_scope_alter", scope = scope, cmd = hint)
+    } else {
+        hok_i18n::t!("cmd.shim_other_scope", scope = scope, cmd = hint)
+    };
+    output::info(hint);
+    Err(crate::ExitCode(2).into())
 }
 
 /// One shim's five rendered cells, in upstream's column order

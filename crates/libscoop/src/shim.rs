@@ -938,17 +938,22 @@ fn replace_dp0(value: &str, dir: Option<&Path>) -> String {
         return value.to_owned();
     };
     let replacement = format!("{}\\", dir.to_string_lossy().trim_end_matches('\\'));
-    value
-        .to_ascii_lowercase()
-        .match_indices("%~dp0")
-        .map(|(at, _)| at)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .fold(value.to_owned(), |mut acc, at| {
-            acc.replace_range(at..at + "%~dp0".len(), &replacement);
-            acc
-        })
+    replace_case_insensitive(value, "%~dp0", &replacement)
+}
+
+/// Replace every case-insensitive occurrence of `needle` — the `.shim` syntax
+/// treats its markers case-insensitively, and Rust's `str::replace` does not.
+fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
+    let lower = haystack.to_ascii_lowercase();
+    let mut out = String::with_capacity(haystack.len());
+    let mut last = 0;
+    for (at, _) in lower.match_indices(needle) {
+        out.push_str(&haystack[last..at]);
+        out.push_str(replacement);
+        last = at + needle.len();
+    }
+    out.push_str(&haystack[last..]);
+    out
 }
 
 /// Expand `%NAME%` references; unknown names are preserved verbatim, matching
@@ -1448,6 +1453,247 @@ pub fn remove_by_name(session: &Session, name: &str) -> Fallible<bool> {
     }
 
     Ok(removed)
+}
+
+// ─── `shim update` / `shim alter` ───────────────────────────────────────────
+
+/// Result of refreshing one scope's shim stubs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UpdateReport {
+    /// How many shims actually got a fresh stub.
+    pub updated: usize,
+    /// Shims whose stub could not be replaced — typically because the program
+    /// is running.
+    pub skipped: Vec<String>,
+}
+
+/// Refresh the `.exe` stub of every shim in the session's scope from the
+/// embedded body, mirroring Scoop's `Update-ShimInstance`.
+///
+/// `names` filters by shim base name; an empty slice refreshes every shim that
+/// has a `.shim` metadata file. The stub variant follows the *target's* PE
+/// subsystem, so a GUI program keeps its windowless shim. A stub locked by a
+/// running process is set aside as `{name}.exe.{ticks}.oldshim` and retried,
+/// exactly like upstream; when the retry fails it is reported in
+/// [`UpdateReport::skipped`] and restored.
+pub fn update_shims(session: &Session, names: &[String]) -> Fallible<UpdateReport> {
+    let shims_dir = session.shims_dir();
+    if !shims_dir.is_dir() {
+        return Ok(UpdateReport::default());
+    }
+
+    let mut metas = shim_metadata_files(&shims_dir)?;
+    if !names.is_empty() {
+        metas.retain(|meta| {
+            meta.file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| names.iter().any(|name| name.eq_ignore_ascii_case(stem)))
+        });
+    }
+
+    // Old Scoop builds stored `\Sysnative\` in shims; it only resolves for
+    // 32-bit callers, so upstream rewrites it to the real System32 path during
+    // an update. Alternatives (`{name}.shim.{app}`) carry the same text.
+    for meta in &metas {
+        for path in shim_alternatives(&shims_dir, meta)? {
+            let _ = migrate_sysnative(&path);
+        }
+    }
+
+    // A crashed earlier run can leave a stub aside; it is safe to drop.
+    for entry in std::fs::read_dir(&shims_dir)?.flatten() {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name.ends_with(".oldshim") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+
+    let mut report = UpdateReport::default();
+    for meta in metas {
+        let Some(name) = meta.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        let dest = shims_dir.join(format!("{name}.exe"));
+        // A `.ps1`/Bash-only shim has no stub to refresh.
+        if !dest.is_file() {
+            continue;
+        }
+        let gui = read_shim_file(&meta)
+            .path
+            .as_deref()
+            .map(strip_quotes)
+            .and_then(|target| shim_target_path(&shims_dir, &target))
+            .map(|target| internal::pe::is_gui(&target))
+            // An unreadable target keeps the stub's current flavour, like
+            // upstream's `Get-PESubsystem` fallback.
+            .unwrap_or_else(|| internal::pe::is_gui(&dest));
+        let body = if gui {
+            HOK_SHIM_GUI_BYTES
+        } else {
+            HOK_SHIM_BYTES
+        };
+        match replace_stub(&dest, body) {
+            Ok(()) => report.updated += 1,
+            Err(_) => report.skipped.push(name.to_owned()),
+        }
+    }
+
+    Ok(report)
+}
+
+/// What `shim alter` did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AlterOutcome {
+    /// The selected source is already the active one.
+    Unchanged { source: String },
+    /// `new_app` now provides the shim.
+    Switched { source: String, new_app: String },
+}
+
+/// Switch a shim to another provider, mirroring Scoop's `alter` subcommand.
+///
+/// Every variant upstream renames (`.shim`, `.cmd`, `.ps1`, extension-less) is
+/// swapped: the current file becomes `.{source}` and the `.{new_app}` backup
+/// takes its place.
+pub fn alter_shim(session: &Session, shim_path: &Path, new_app: &str) -> Fallible<AlterOutcome> {
+    let source = shim_info(session, shim_path).source;
+    if source.eq_ignore_ascii_case(new_app) {
+        return Ok(AlterOutcome::Unchanged { source });
+    }
+    let Some(parent) = shim_path.parent() else {
+        return Ok(AlterOutcome::Unchanged { source });
+    };
+    let Some(stem) = shim_path.file_stem().and_then(|stem| stem.to_str()) else {
+        return Ok(AlterOutcome::Unchanged { source });
+    };
+    let base = parent.join(stem);
+
+    for ext in ["", "shim", "cmd", "ps1"] {
+        let old = if ext.is_empty() {
+            base.clone()
+        } else {
+            base.with_extension(ext)
+        };
+        if !old.is_file() {
+            continue;
+        }
+        let backup = PathBuf::from(format!("{}.{source}", old.display()));
+        let replacement = PathBuf::from(format!("{}.{new_app}", old.display()));
+        // `Rename-Item -Force`: an existing backup for the current source is
+        // replaced rather than making the rename fail.
+        if backup.exists() {
+            std::fs::remove_file(&backup)?;
+        }
+        std::fs::rename(&old, &backup)?;
+        if replacement.is_file() {
+            std::fs::rename(&replacement, &old)?;
+        }
+    }
+
+    Ok(AlterOutcome::Switched {
+        source,
+        new_app: new_app.to_owned(),
+    })
+}
+
+/// Every `*.shim` metadata file in a shims directory, sorted for a stable
+/// update order.
+fn shim_metadata_files(dir: &Path) -> Fallible<Vec<PathBuf>> {
+    let mut metas = std::fs::read_dir(dir)?
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|ty| ty.is_file()))
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("shim"))
+        })
+        .collect::<Vec<_>>();
+    metas.sort();
+    Ok(metas)
+}
+
+/// A `.shim` metadata file plus its saved alternatives (`{name}.shim.{app}`).
+fn shim_alternatives(dir: &Path, meta: &Path) -> Fallible<Vec<PathBuf>> {
+    let mut paths = vec![meta.to_path_buf()];
+    let Some(file_name) = meta.file_name().and_then(|name| name.to_str()) else {
+        return Ok(paths);
+    };
+    let prefix = format!("{file_name}.");
+    for entry in std::fs::read_dir(dir)?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(&prefix) {
+            paths.push(dir.join(name));
+        }
+    }
+    Ok(paths)
+}
+
+/// Rewrite `\Sysnative\` in a shim's first line to the real System32 path,
+/// preserving the file's timestamp (the newest alternative wins in `alter`).
+fn migrate_sysnative(path: &Path) -> Fallible<()> {
+    let text = std::fs::read_to_string(path)?;
+    let (first, rest) = match text.split_once('\n') {
+        Some((first, rest)) => (first, Some(rest)),
+        None => (text.as_str(), None),
+    };
+    let needle = "\\sysnative\\";
+    if !first.to_ascii_lowercase().contains(needle) {
+        return Ok(());
+    }
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_owned());
+    let rewritten = replace_case_insensitive(first, needle, &format!("{system_root}\\System32\\"));
+    let rewritten = match rest {
+        Some(rest) => format!("{rewritten}\n{rest}"),
+        None => rewritten,
+    };
+    let modified = std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok();
+    std::fs::write(path, rewritten.as_bytes())?;
+    if let Some(modified) = modified {
+        let file = std::fs::OpenOptions::new().write(true).open(path)?;
+        let _ = file.set_times(std::fs::FileTimes::new().set_modified(modified));
+    }
+    Ok(())
+}
+
+/// Replace a stub, moving it aside when it is locked by a running process.
+fn replace_stub(dest: &Path, body: &[u8]) -> std::io::Result<()> {
+    if std::fs::write(dest, body).is_ok() {
+        return Ok(());
+    }
+    let file_name = dest
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let ticks = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    let aside = dest.with_file_name(format!("{file_name}.{ticks}.oldshim"));
+    std::fs::rename(dest, &aside)?;
+    match std::fs::write(dest, body) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            // Put the original back rather than leaving the shim missing.
+            let _ = std::fs::rename(&aside, dest);
+            Err(err)
+        }
+    }
+}
+
+/// Resolve a `.shim` target against the shims directory; absolute paths and
+/// `~\..\` relatives both work.
+fn shim_target_path(shims_dir: &Path, target: &str) -> Option<PathBuf> {
+    let rooted = Path::new(target).is_absolute()
+        || target.starts_with(['\\', '/'])
+        || target.as_bytes().get(1).is_some_and(|colon| *colon == b':');
+    Some(if rooted {
+        PathBuf::from(target)
+    } else {
+        shims_dir.join(target)
+    })
 }
 
 #[cfg(test)]
@@ -2366,6 +2612,149 @@ mod tests {
         assert_eq!(
             resolved.env.as_deref(),
             Some("env:UNKNOWN = %HOK_TEST_NOT_SET%")
+        );
+    }
+
+    // ─── `shim update` / `shim alter` ───────────────────────────────────────
+
+    /// `update_shims` replaces every stub with the embedded body, following the
+    /// target's subsystem; a script-only shim has no stub to replace.
+    #[test]
+    fn update_refreshes_stubs_and_keeps_the_gui_variant() {
+        let root = test_utils::tmpdir("shim_update");
+        let session = test_utils::test_session(&root);
+        let shims = session.shims_dir();
+        std::fs::create_dir_all(&shims).unwrap();
+
+        let console = root.join("console.exe");
+        test_utils::write_fake_pe(&console, 3);
+        let gui = root.join("gui.exe");
+        test_utils::write_fake_pe(&gui, 2);
+        for (name, target) in [("console", &console), ("gui", &gui)] {
+            std::fs::write(
+                shims.join(format!("{name}.shim")),
+                format!("path = \"{}\"\r\n", target.display()),
+            )
+            .unwrap();
+            std::fs::write(shims.join(format!("{name}.exe")), b"stale").unwrap();
+        }
+        // No `.exe`: a `.ps1`-only shim is not refreshed.
+        std::fs::write(shims.join("script.ps1"), "# script").unwrap();
+
+        let report = update_shims(&session, &[]).unwrap();
+        assert_eq!(report.updated, 2, "{report:?}");
+        assert!(report.skipped.is_empty());
+        assert_eq!(
+            std::fs::read(shims.join("console.exe")).unwrap(),
+            HOK_SHIM_BYTES
+        );
+        assert_eq!(
+            std::fs::read(shims.join("gui.exe")).unwrap(),
+            HOK_SHIM_GUI_BYTES
+        );
+        assert!(!shims.join("script.exe").exists());
+    }
+
+    /// A name filter refreshes only the named shims.
+    #[test]
+    fn update_honors_the_name_filter() {
+        let root = test_utils::tmpdir("shim_update_filter");
+        let session = test_utils::test_session(&root);
+        let shims = session.shims_dir();
+        std::fs::create_dir_all(&shims).unwrap();
+        let target = root.join("app.exe");
+        test_utils::write_fake_pe(&target, 3);
+        for name in ["first", "second"] {
+            std::fs::write(
+                shims.join(format!("{name}.shim")),
+                format!("path = \"{}\"\r\n", target.display()),
+            )
+            .unwrap();
+            std::fs::write(shims.join(format!("{name}.exe")), b"stale").unwrap();
+        }
+
+        let report = update_shims(&session, &["first".to_owned()]).unwrap();
+        assert_eq!(report.updated, 1);
+        assert_eq!(
+            std::fs::read(shims.join("first.exe")).unwrap(),
+            HOK_SHIM_BYTES
+        );
+        assert_eq!(std::fs::read(shims.join("second.exe")).unwrap(), b"stale");
+    }
+
+    /// The old-Scoop `\Sysnative\` path is migrated to the real System32 path.
+    #[test]
+    fn update_migrates_sysnative_paths() {
+        let root = test_utils::tmpdir("shim_update_sysnative");
+        let session = test_utils::test_session(&root);
+        let shims = session.shims_dir();
+        std::fs::create_dir_all(&shims).unwrap();
+        std::fs::write(shims.join("probe.exe"), HOK_SHIM_BYTES).unwrap();
+        std::fs::write(
+            shims.join("probe.shim"),
+            "path = \"C:\\Windows\\Sysnative\\probe.exe\"\r\n",
+        )
+        .unwrap();
+
+        update_shims(&session, &[]).unwrap();
+        let migrated = std::fs::read_to_string(shims.join("probe.shim")).unwrap();
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_owned());
+        assert!(
+            migrated.contains(&format!("{system_root}\\System32\\probe.exe")),
+            "{migrated}"
+        );
+        assert!(!migrated.contains("Sysnative"), "{migrated}");
+    }
+
+    /// `alter_shim` swaps the active file with the `.{app}` backup and keeps the
+    /// previous provider as `.{old source}`.
+    #[test]
+    fn alter_swaps_the_active_variant() {
+        let root = test_utils::tmpdir("shim_alter");
+        let session = test_utils::test_session(&root);
+        let shims = session.shims_dir();
+        std::fs::create_dir_all(&shims).unwrap();
+        std::fs::write(shims.join("demo.exe"), HOK_SHIM_BYTES).unwrap();
+        std::fs::write(
+            shims.join("demo.shim"),
+            "path = \"C:\\apps\\appa\\current\\demo.exe\"\r\n",
+        )
+        .unwrap();
+        std::fs::write(
+            shims.join("demo.shim.otherapp"),
+            "path = \"C:\\apps\\otherapp\\current\\demo.exe\"\r\n",
+        )
+        .unwrap();
+
+        let outcome = alter_shim(&session, &shims.join("demo.shim"), "otherapp").unwrap();
+        assert_eq!(
+            outcome,
+            AlterOutcome::Switched {
+                source: "appa".to_owned(),
+                new_app: "otherapp".to_owned(),
+            }
+        );
+        assert!(
+            std::fs::read_to_string(shims.join("demo.shim"))
+                .unwrap()
+                .contains("otherapp"),
+            "the backup must become active"
+        );
+        assert!(
+            std::fs::read_to_string(shims.join("demo.shim.appa"))
+                .unwrap()
+                .contains("appa"),
+            "the previous source must be kept as an alternative"
+        );
+        assert!(!shims.join("demo.shim.otherapp").exists());
+
+        // Selecting the current source changes nothing.
+        let unchanged = alter_shim(&session, &shims.join("demo.shim"), "otherapp").unwrap();
+        assert_eq!(
+            unchanged,
+            AlterOutcome::Unchanged {
+                source: "otherapp".to_owned()
+            }
         );
     }
 }

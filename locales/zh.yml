@@ -269,6 +269,17 @@ cmd:
   shim_field_alternatives: "备选来源"
   shim_field_is_global: "全局"
   shim_field_is_hidden: "已隐藏"
+  shim_no_alternatives: "未找到 %{name} 的备选来源。"
+  shim_alternatives_of: "'%{name}' 的备选来源："
+  shim_alter_cancelled: "未做选择，shim 保持不变"
+  shim_already_from: "%{name} 已来自 %{source}，无需更改。"
+  shim_using_from: "将 %{name} 的默认来源切换为 %{app}"
+  shim_alter_done: "完成。"
+  shim_other_scope_alter: "存在一个%{scope} shim；运行 '%{cmd}' 切换其来源"
+  shim_updating: "正在更新 shim"
+  shim_update_done: "完成。"
+  shim_update_skipped: "跳过 %{count} 个 shim：%{names}"
+  shim_update_retry: "稍后运行 'hok shim update <shim(s)>' 重试。"
   missing_checkver_scan: "已扫描 %{total} 个清单: %{missing} 缺少 checkver, %{noauto} 缺少 autoupdate, %{unparsable} 无法解析。"
   missing_checkver_all: "所有清单都有 checkver 和 autoupdate。"
   home_not_found: "找不到名为 '%{query}' 的包。"
@@ -881,6 +892,8 @@ cli_help:
         hok shim rm <名称>...                 移除 shims（注意: 可能移除应用清单创建的 shim）
         hok shim list [<正则模式>...]         列出所有 shims 或匹配的 shims
         hok shim info <名称>                  显示 shim 的信息
+        hok shim alter <名称>                 切换 shim 的来源
+        hok shim update [<名称>...]           刷新 shim 主体
 
       `-g/--global` 可出现在 `--` 之前的任意位置，`hok shim -g list` 与
       `hok shim list -g` 是同一条命令，都只列出全局 shims。
@@ -900,6 +913,10 @@ cli_help:
       list.patterns: 用于过滤的正则模式
       info: 显示特定应用的 shim 信息
       info.name: Shim 名称
+      alter: 切换 shim 的目标来源
+      alter.name: Shim 名称
+      update: 更新 shim 主体
+      update.names: 要更新的 shim 名称（省略时更新全部）
   status:
     about: 显示所有已安装应用的状态
     args:

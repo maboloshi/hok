@@ -89,8 +89,9 @@ pub use package::manifest::{Checkver, Manifest, parse_file};
 pub use package::{QueryOption, SyncOption};
 pub use session::Session;
 pub use shim::{
-    BodyInfo, ShimDetails, ShimFile, ShimInfo, add_custom, list_shim_info, read_shim_file,
-    remove_by_name, shim_details, shim_file, shim_info,
+    AlterOutcome, BodyInfo, ShimDetails, ShimFile, ShimInfo, UpdateReport, add_custom, alter_shim,
+    list_shim_info, read_shim_file, remove_by_name, shim_details, shim_file, shim_info,
+    update_shims,
 };
 
 /// Public filesystem helpers (thin facade over [`internal::fs`]).
