@@ -80,13 +80,13 @@ DSH 只保证**常驻**文件在需要时已被注入：仓库根 `AGENTS.md` �
 
 1. **首次入库单独一条**：`chore(agents): bring the .agents workspace under version control`。
    整个目录一次进库（文件数不写死——它刚被证明会变），混进任何主题提交都会把该主题的 diff 淹掉。
-2. **此后：同主题同提交**。收尾回填（**计划 / 审计 / 技能**，清单见
-   [`skills/hok-worktree-parallel.md`](skills/hok-worktree-parallel.md) → 「收尾四件套」）与代码改动
-   **放同一个提交**——它们是一次会话的闭环，拆开会让文档引用尚未落地的代码。**日志条目例外：自成一条收尾提交**
-   （`docs(agents): log …`），因为条目第 3 行要引用本次主题的代码提交 sha，与代码同提交无法自引
-   （触发与格式见 [`docs/AGENTS.md`](docs/AGENTS.md) R7）。纯文档/技能改动同样用 `docs(agents): …` 起头。
+2. **此后：同主题同提交**。收尾回填（**计划 / 审计 / 技能 / 日志**，清单见
+   [`skills/hok-worktree-parallel.md`](skills/hok-worktree-parallel.md) → 「收尾清单」）与代码改动
+   **放同一个提交**——它们是一次会话的闭环，拆开会让文档引用尚未落地的代码。
+   日志条目**不再单独提交**：追加进 `docs/devlog/<YYYY-MM>.md`，随该主题提交
+   （触发与格式见 [`docs/AGENTS.md`](docs/AGENTS.md) R7）。纯文档/技能改动用 `docs(agents): …` 起头。
 3. **显式列文件**：禁 `git add -A` / `git add .`；允许按主题显式列到文件集，例如
-   `git add .agents/docs/devlog/2026-09-26-*.md .agents/skills/hok-x.md`。
+   `git add .agents/docs/devlog/2026-12.md .agents/skills/hok-x.md`。
    （首次入库那一条例外：允许 `git add .agents` —— 整目录就是该提交的唯一主题。）
 4. **worktree 里改了本目录，必须随该主题提交落地**，不能留在 worktree 内——删掉 worktree 就丢了
    （未跟踪时代不存在这个风险）。
@@ -102,9 +102,11 @@ DSH 只保证**常驻**文件在需要时已被注入：仓库根 `AGENTS.md` �
 - 可复用脚本放 `scripts/`；一次性的分析/探针脚本用完即删（实验室是 `.agents/tmp/`，跟踪的副本只留给
   "还要再跑一次"的），禁止散落在 `docs/` 或项目根。
 - **门禁脚本**（收尾一次跑齐）：
-  - `devlog-index.mjs` —— 生成 `docs/devlog/README.md`（`--check` 为门禁模式）；
   - `doc-links.mjs` —— 文档相对链接完整性检查（`.agents/**` + `docs/**` + 根 `*.md`，断链则 exit 1）；
   - `docs-index-check.mjs` —— 索引覆盖率检查（R6：`docs/` 下的文件是否都已登记，缺口则 exit 1）。
+
+  日志没有索引脚本：`devlog-index.mjs` 已于 2026-12-06 删除（日志改为按月一文件，见
+  [`docs/AGENTS.md`](docs/AGENTS.md) R7），`docs/devlog/README.md` 是 94 条历史的冻结快照。
 - **可复跑的调查工具**（被活文档引为复跑入口，故保留）：
   - `cleanup-bench/` —— `cleanup` 删除性能与 TTY 实测 harness（`bench.rs`/`bench2.rs`/`probe3.rs` +
     ConPTY 宿主 `conpty-capture.rs` + 真 TTY 录制样本；入口见 `docs/research/cleanup-delete-perf.md`
@@ -115,8 +117,6 @@ DSH 只保证**常驻**文件在需要时已被注入：仓库根 `AGENTS.md` �
   收尾建议一次跑齐：
 
   ```powershell
-  node .agents/scripts/devlog-index.mjs            # 重新生成 devlog 索引
-  node .agents/scripts/devlog-index.mjs --check    # 索引过期则 exit 1
   node .agents/scripts/doc-links.mjs               # 断链则 exit 1
   node .agents/scripts/docs-index-check.mjs        # 索引有缺口则 exit 1
   ```

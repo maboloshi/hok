@@ -139,13 +139,12 @@ Shim testing sandbox — four language impls: `C#_Shim_v0.1.1/`, `C++_Shim_v0.1.
   `.agents/skills/hok-rust-gate-practice` (edition 2024, file-scoped `rustfmt`, never a whole-workspace
   `cargo fmt` while the tree already has diffs).
 - **Before landing** (fill-in and records) — every session that lands something runs the wrap-up back-fill
-  ([`.agents/skills/hok-worktree-parallel`](.agents/skills/hok-worktree-parallel.md) → 收尾四件套) and
-  leaves exactly one devlog entry, which ships as its own wrap-up commit. Trigger, format and commit
-  placement:
-  [`.agents/docs/AGENTS.md`](.agents/docs/AGENTS.md) R7; the document checks must exit 0
-  (`node .agents/scripts/devlog-index.mjs --check`, `doc-links.mjs`, `docs-index-check.mjs`);
-  report archiving follows [`.agents/docs/AGENTS.md`](.agents/docs/AGENTS.md) R1–R9
-  (procedure: `.agents/skills/hok-report-archive`).
+  ([`.agents/skills/hok-worktree-parallel`](.agents/skills/hok-worktree-parallel.md) → 收尾清单) and records
+  only what it actually decided. A log entry (trigger, 3–6 line format) is appended to
+  `docs/devlog/<YYYY-MM>.md` and ships **in the topic commit** — no separate wrap-up commit:
+  [`.agents/docs/AGENTS.md`](.agents/docs/AGENTS.md) R7. The document checks must exit 0
+  (`node .agents/scripts/doc-links.mjs`, `docs-index-check.mjs`); report archiving follows
+  [`.agents/docs/AGENTS.md`](.agents/docs/AGENTS.md) R1–R9 (procedure: `.agents/skills/hok-report-archive`).
 
 ### Session hygiene
 - Global `session-scope-guard`: once a topic has clearly drifted from the opening subject *and* will
@@ -160,7 +159,7 @@ Shim testing sandbox — four language impls: `C#_Shim_v0.1.1/`, `C++_Shim_v0.1.
   environment traps and a main-line review at block boundaries. The parent session owns the landing
   checklist and the handover document.
 - **Worktrees** — global `worktree-parallel`, repo specifics
-  `.agents/skills/hok-worktree-parallel` (script path, self-test, wrap-up quartet). The load-bearing
+  `.agents/skills/hok-worktree-parallel` (script path, self-test, wrap-up checklist). The load-bearing
   rules are:
   - one conversation = one worktree = one topic, based on the main line's **current** tip;
   - the main line advances by `--ff-only` when it can; when a branch has genuinely diverged a **merge
@@ -208,9 +207,8 @@ Shim testing sandbox — four language impls: `C#_Shim_v0.1.1/`, `C++_Shim_v0.1.
 - **Root doc ownership** (the Doc Map in [`ARCHITECTURE.md`](ARCHITECTURE.md) is the本体, this is a pointer):
   `README.md` / `README-zh.md` usage, `DESIGN.md` / `DESIGN-zh.md` design rationale, `ARCHITECTURE.md` shipped
   structure, `CHANGELOG.md` per release, `docs/` long-lived reference, `.agents/docs/` working documents.
-- **Committing `.agents/**`**: the first landing is one dedicated commit; after that the plan/audit/skill
-  back-fill rides along with its code topic (one topic = one commit), while the devlog entry ships as its
-  own wrap-up commit — it has to cite that topic's sha. Files are staged explicitly (never `git add -A` / `.`),
+- **Committing `.agents/**`**: the first landing is one dedicated commit; after that the plan/audit/skill/log
+  back-fill rides along with its code topic (one topic = one commit). Files are staged explicitly (never `git add -A` / `.`),
   and anything changed inside a worktree must land with that topic. Full rules:
   [`.agents/AGENTS.md`](.agents/AGENTS.md) → 「提交约定」.
 - References into `.agents/**` from tracked files must be **repo-relative**; machine-local absolute paths

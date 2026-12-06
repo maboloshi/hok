@@ -11,7 +11,7 @@ metadata:
 | 要找什么 | 去哪 |
 |---|---|
 | **逐项现状**（P0/P1/P2/P3 的 ✅/⏸ 与依据） | [`.agents/docs/active/audit/scoop-gap-status.md`](../docs/active/audit/scoop-gap-status.md) |
-| **逐次落地记录**（哪次会话改了什么） | [`docs/devlog/`](../docs/devlog/)（一条一文件，按日期） |
+| **逐次落地记录**（哪次会话改了什么） | [`docs/devlog/`](../docs/devlog/)（2026-12 起按月一文件；更早是一条一文件） |
 | 差距总表（2026-08 审计原文） | [`scoop-gap-analysis-2026-08.md`](../docs/active/audit/scoop-gap-analysis-2026-08.md) |
 | 全命令偏离审计（约 280 条） | [`command-deviation-audit-2026-09.md`](../docs/active/audit/command-deviation-audit-2026-09.md) |
 | 修复计划（已归档） | [`reports/command-deviation-fix-plan-2026-09.md`](../docs/reports/command-deviation-fix-plan-2026-09.md) |
@@ -25,8 +25,8 @@ metadata:
 - **行为锚**：本地官方源码（路径见 [[local-scoop-source-path]]），**勿联网**。
 - **编号**：P0 = 不兼容/静默错误；P1 = CLI 兼容缺口；P2 = 功能缺口；P3 = 低/风格。
   状态 **✅=已修 / ⏸=暂缓或有意不做**。
-- **收尾**：每修完一项 → 改状态表那一行 + 写一条 devlog（触发与格式见
-  [`docs/AGENTS.md` R7](../docs/AGENTS.md)）。**别再往本文件堆落地记录**（判据见
+- **收尾**：每修完一项 → 改状态表那一行 +（有非显然决策/坑/数据时）在当月 `docs/devlog/<YYYY-MM>.md` 追加一条
+  （触发与格式见 [`docs/AGENTS.md` R7](../docs/AGENTS.md)）。**别再往本文件堆落地记录**（判据见
   [`skills/AGENTS.md`](AGENTS.md)）。
 
 ## Manifest 解析专题（单入口架构）

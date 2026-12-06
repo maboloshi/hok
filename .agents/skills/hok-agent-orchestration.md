@@ -34,7 +34,7 @@ metadata:
 - **子代理自测一次**（它唯一能自我证伪的机会）：`cargo clippy -p libscoop --all-targets -- -D warnings`
   + `cargo test -p libscoop` + 改动文件的 fmt 检查（**检查模式写法见 [[hok-rust-gate-practice]]**）。
 - **主干一次完整门禁，在最终树上**：`cargo test --workspace`（含根 `tests/*`）+
-  `clippy --workspace --all-targets` + 三个文档门禁（`devlog-index --check` / `doc-links` / `docs-index-check`）。
+  `clippy --workspace --all-targets` + 两个文档门禁（`doc-links` / `docs-index-check`）。
 - **顺序固定**：重放/解冲突 → 重跑门禁 → 以**重放后的 tip** 当 `-VerifiedRef` 再 ff
   （base 落后时先 ff 必然报漂移，那是预期不是错误）。
 - 不要为了省而砍掉**新写的、能反驳自己假设的那条用例**；也别对同一棵树连跑两遍门禁。
@@ -42,6 +42,6 @@ metadata:
 ## 4. 决策与记录的落点
 
 - 用户拍板的决定（含"有意偏离"）逐条登记到计划/审计对应行——否则下次分不清"决定"与"疏忽"。
-- 每个落地会话的固定回填清单一律见 [[hok-worktree-parallel]] → 「收尾四件套」。
+- 每个落地会话的固定回填清单一律见 [[hok-worktree-parallel]] → 「收尾清单」。
 - 换对话前把交接写进计划文档（起点 tip、余项与建议、可复制的开场 prompt、必读注意事项）；
   口头交接等于没交接。

@@ -1,7 +1,7 @@
 ---
 name: hok-worktree-parallel
 title: hok 并行 worktree 专属细则
-description: 在 hok 里开 worktree 并行干活、做主线落地、或做会话收尾回填时读：本仓专属的 worktree 细则、分支与主线的最新命名、沙箱坑与收尾四件套（通用纪律与脚本见全局 worktree-parallel）。
+description: 在 hok 里开 worktree 并行干活、做主线落地、或做会话收尾回填时读：本仓专属的 worktree 细则、分支与主线的最新命名、沙箱坑与收尾清单（通用纪律与脚本见全局 worktree-parallel）。
 metadata:
   type: project
 ---
@@ -53,6 +53,5 @@ pwsh "$HOME/.agents/skills/worktree-parallel/scripts/worktree-merge.ps1" -Worktr
   **预防**：落地前先确认 worktree 不在 detached HEAD（`git -C <worktree> rev-parse --abbrev-ref HEAD` 应为分支名）；子代理若用 `cherry-pick -n` 重放，必须让它把分支引用指到新 tip（`git branch -f <branch> <tip>`）再报"可合并 tip"。
 - 自测（须在本仓根运行）：`pwsh "$HOME/.agents/skills/worktree-parallel/scripts/test-worktree-merge.ps1"`。
 
-## 收尾四件套（固定动作）
-① 活动计划 [`.agents/docs/active/plan/pending-tasks.md`](../docs/active/plan/pending-tasks.md) 自己那行（该表的存续项都在这里）；② `.agents/docs/active/audit/command-deviation-audit-2026-09.md` 对应条/状态行（对标项则改 [`scoop-gap-status.md`](../docs/active/audit/scoop-gap-status.md)）；③ **写一条 devlog**（触发与格式见 [`docs/AGENTS.md` R7](../docs/AGENTS.md)），再跑 `node .agents/scripts/devlog-index.mjs`（索引自动生成，禁手改）——**不再往技能里追加落地记录**（判据见 [`skills/AGENTS.md`](AGENTS.md)）。报告归档见 [[hok-report-archive]]。
-
+## 收尾清单（固定动作）
+① **有对应行才回填**：活动计划 [`.agents/docs/active/plan/pending-tasks.md`](../docs/active/plan/pending-tasks.md) 自己那行；`.agents/docs/active/audit/command-deviation-audit-2026-09.md` 对应条/状态行（对标项则改 [`scoop-gap-status.md`](../docs/active/audit/scoop-gap-status.md)）——没有对应行就跳过，别为"凑回填"新建行。② 本次含**非显然决策 / 踩过的坑 / 实测数据 / 被否决的方案** → 在 `docs/devlog/<YYYY-MM>.md` 末尾追加 3–6 行一条，**随该主题提交**（触发与格式见 [`docs/AGENTS.md` R7](../docs/AGENTS.md)）；没有就不写。③ **不往技能里追加落地记录**（判据见 [`skills/AGENTS.md`](AGENTS.md)）；报告归档见 [[hok-report-archive]]。

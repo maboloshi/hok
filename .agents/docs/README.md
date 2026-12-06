@@ -1,7 +1,8 @@
 # 活文档索引（`.agents/docs/`）
 
 > 本文件是 `.agents/docs/` 的**唯一活文档入口**。规则见 [`AGENTS.md`](AGENTS.md)。
-> 已冻结归档见 [`reports/README.md`](reports/README.md)；日志索引见 [`devlog/README.md`](devlog/README.md)。
+> 已冻结归档见 [`reports/README.md`](reports/README.md)；日志按月一文件（`devlog/<YYYY-MM>.md`），
+> 旧索引 [`devlog/README.md`](devlog/README.md) 是 2026-12-06 之前的冻结快照。
 > 新增/移动/归档文档时**必须在同一次改动里更新本文件**（规则 R6）。
 
 ## active/spec — 会被修订的规格与设计

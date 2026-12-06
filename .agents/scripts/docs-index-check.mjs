@@ -47,6 +47,5 @@ coverage('legacy', 'README.md');
     if (exists && !ok) { console.log(`   未登记目录: reports/${d}/`); bad++; }
   }
 }
-// devlog 由脚本生成索引，这里只核对生成物是否最新
 console.log(`\n索引缺口合计: ${bad}`);
 if (bad) process.exit(1);

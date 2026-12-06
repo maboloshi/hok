@@ -19,9 +19,9 @@ Updated: 2026-10-04
 | 提交前：整体 review（行为锚点/边界/架构/收益） | 全局 `proactive-review` + `hok-proactive-review` | Gates → Before committing | ✅ |
 | 暂存前：一主题一 commit / `-c core.autocrlf=false` / `git commit -F <file>` | 全局 `git-commit-practice` | Gates → Before staging（本次补） | ✅ |
 | 收尾：fmt / clippy / test 确定性闭环 | 全局 `rust-deterministic-gate` + `hok-rust-gate-practice` | Gates → Deterministic wrap-up | ✅ |
-| 落地：每个有落地的会话一条 devlog（触发 / 格式 / 落哪条提交） | `.agents/docs/AGENTS.md` R7 | Gates → Before landing | ✅（`c186cf5`） |
-| 落地：三个文档检查脚本必须 exit 0 | `.agents/AGENTS.md` 脚本一节 | Gates → Before landing（本次补） | ✅ |
-| 落地：计划行 / 审计条回填 | `hok-worktree-parallel` §收尾四件套（清单本体）+ `pending-tasks` 与各审计文档（回填落点） | Gates → Before landing（指向四件套本体） | ✅ |
+| 落地：有非显然决策 / 坑 / 数据时追加一条日志（触发 / 格式 / 落哪条提交） | `.agents/docs/AGENTS.md` R7 | Gates → Before landing | ✅（`c186cf5`；2026-12-06 改为按月一文件、随主题提交） |
+| 落地：两个文档检查脚本必须 exit 0 | `.agents/AGENTS.md` 脚本一节 | Gates → Before landing（本次补） | ✅（2026-12-06 删掉 devlog 索引门禁） |
+| 落地：计划行 / 审计条回填（有对应行才填） | `hok-worktree-parallel` §收尾清单（清单本体）+ `pending-tasks` 与各审计文档（回填落点） | Gates → Before landing（指向收尾清单本体） | ✅ |
 | 收尾：报告归档 / 双轴归属 / 索引更新 | `.agents/docs/AGENTS.md` R1–R9 | Gates → Before landing + Agent workspace | ✅ |
 | 全程：token 最省（不整拉文件、不回灌 stdout） | 全局 `token-efficient-processing` | Always-on（本次补） | ✅ |
 | 全程：写文件 UTF-8 无 BOM + LF + 末行换行 | 全局 `file-editing` | Always-on（本次补） | ✅ |
@@ -52,7 +52,8 @@ Updated: 2026-10-04
    - **主线名来源**（3 处：根 Parallel work、`pending-tasks.md` 头块的「基线」行、`hok-worktree-parallel`）
      → 本体 = `hok-worktree-parallel`「本仓事实」（本机值 + 重设命令）；根不再把主线写成 `main`。
    - **收尾四件套**（根 Before landing、`.agents/AGENTS.md`「提交约定」2、`hok-agent-orchestration` §7、
-     `hok-worktree-parallel`）→ 本体 = `hok-worktree-parallel` §收尾四件套（本域内容是「回填哪一行」）。
+     `hok-worktree-parallel`）→ 本体 = `hok-worktree-parallel` §收尾清单（本域内容是「回填哪一行」；
+     2026-12-06 起该节由「四件套」瘦身为「收尾清单」）。
    - **去重量化门槛**（全局 `proactive-review` / `hok-code-organization` / `hok-proactive-review`）
      → **推翻本节原建议**：原判「保留 `hok-code-organization`」，但那会让全局技能反向依赖某个仓库的技能。
      改走「通用门槛留在全局」——本体 = 全局 `proactive-review` §7；`hok-code-organization` 只留 P2-6 判例数字

@@ -11,7 +11,7 @@
 |---|---|---|
 | 活 | `active/` | 仍在指导当前工作 |
 | 活 | `research/` | 调研结论已定，不再驱动计划（但未被取代，故不归档） |
-| 活 | `devlog/` | 开发日志：**一条一文件** |
+| 活 | `devlog/` | 开发日志：**按月一文件、append-only**（2026-12-06 起；此前 94 条一条一文件为冻结区） |
 | 死 | `reports/` | 已被取代 / 已闭环 → **永久冻结** |
 | 死 | `legacy/` | 失效提案、上游 issue/PR 草稿与补丁 |
 
@@ -34,10 +34,10 @@
 |---|---|---|
 | 活文档（持续演进） | `<主题>.md`，**不带日期** | `active/spec/output-system-design.md`、`active/audit/unsafe-audit.md`、`active/plan/pending-tasks.md` |
 | 一次性快照（审计 / 调研） | `<主题>-<YYYY-MM>.md`，日期到**月** | `active/audit/command-deviation-audit-2026-09.md`、`research/cleanup-delete-perf.md` |
-| 日志条目 | `<YYYY-MM-DD>-<english-slug>.md`，完整日期 | `devlog/2026-09-26-manifest-cache-warn-latch.md` |
+| 日志条目 | 当月文件 `<YYYY-MM>.md`，片段标题写在文件内 | `devlog/2026-12.md` |
 | 索引 / 规范 | 固定名 | `README.md`、`AGENTS.md` |
 
-- **slug 一律英文 kebab**（日志条目同）；中文只出现在文件**内**的 `# ` 标题行。
+- **slug 一律英文 kebab**（历史日志条目同，它们已冻结；新日志条目用中文片段标题，见 R7）。
 - **禁冗余后缀**：`-research`（已在 `research/` 内）、`-audit` / `-investigation`（已在 `audit/` 内）。
 - **禁**无主题名（`analysis-report`）、全大写（`FINAL_AUDIT.md`）。
 - **规则只管新建**；历史文件不强制改名。唯一例外——**名字会说谎就立即改**：
@@ -86,8 +86,9 @@ Updated: YYYY-MM-DD
 ## R6 索引（与 DSH 相反，故意保留中央索引）
 
 - `docs/README.md` —— 活文档总索引；
-- `docs/reports/README.md` —— 归档清单（含"归档原因"列）；
-- `docs/devlog/README.md` —— **脚本生成，禁手改**。
+- `docs/reports/README.md` —— 归档清单（含"归档原因"列）。
+
+日志**不设索引**：按月文件本身按时间排序（R7）。
 
 **新文档必须在同一次改动里进索引。** 2026-09-26 发现 `reports/README.md` 漏登记 4 篇
 （`h3-parse-visibility-design`、`manifest-runtime-tolerance-scoping`、`rars-winsqlite3-handover`、`status-gap-analysis`），
@@ -96,32 +97,30 @@ Updated: YYYY-MM-DD
 > DSH 官方仓库明令禁止中央索引（`.agents/notes/README.md`），因为它有 `verify-agent-note-format` 之类的门禁脚本可替代。
 > 本仓库没有门禁，人工索引成本低、收益实，故**保留**。
 
-## R7 日志：一条一文件
+## R7 日志：按月一文件（append-only）
 
-- **何时写**：**每个有落地的开发会话写一条**——判据是"有没有落地"，不是"改动够不够大"。
-  计入：代码或文档改动落地、计划项/对标项修完、更正旧结论、审计或调研产出。纯问答、只读排查不计入。
+- **何时写**：本次落地包含**非显然决策、踩过的坑、实测数据或被否决的方案**时写一条。
+  判据是"下次还要不要知道"，不是"改动大不大"：纯对齐、纯文案、纯机械改动**不写**。
   常驻闸门见根 `AGENTS.md` → `### Gates (non-trivial changes)` → **Before landing**。
-- **落在哪条提交**：**自成一条收尾提交**（`docs(agents): log …`），不与代码同提交——第 3 行要引用
-  本次主题的代码提交 sha，同提交就无法自引。
-- 位置：`docs/devlog/YYYY-MM-DD-<english-slug>.md`（**扁平**）。
-  索引 `docs/devlog/README.md` 由 `scripts/devlog-index.mjs` 生成，**禁手改**：日期降序，同日按入库时间
-  （新增该文件的提交的 committer date，脚本向 git 取；尚未提交的新条目视为最新）降序——文件名只精确到日，
-  同日若只按 slug 排，新条目会被插到旧条目下面。
-- 条目格式（脚本按此解析）：
+- **落在哪条提交**：**随该主题的提交**。不再单独开 `docs(agents): log …` 收尾提交——条目不再自引 sha，
+  拆两条提交的理由随之消失。
+- **位置**：`docs/devlog/<YYYY-MM>.md`，一条**追加在文件末尾**（时间正序），当月文件不存在则新建。
+  `2026-08` ~ `2026-12` 的 94 条一条一文件条目与旧 `README.md` 索引是**冻结区**：只读，不再新增、不改写正文。
+- 条目格式（一条 3–6 行）：
 
   ```markdown
-  # <主题>
-
-  > <YYYY-MM-DD> ｜ 提交 `<sha>`[, `<sha>`…] ｜ worktree `<path>` ｜ 分支 `<name>`
-
-  <正文；子章节用 ## >
+  ## 2026-12-06 shim 外围能力面对齐
+  `c6d0b87` `788b392` `0a12e79` ｜ 结论：…… ｜ 坑：…… ｜ 验证：…… ｜ 详见 <文档相对路径>。
   ```
 
-  索引脚本：日期取自**文件名**，主题取自首行 `# `，提交 sha 取自第 3 行的反引号内容。
-- slug 用英文 kebab（`manifest-cache-warn-latch`、`7z-empty-entries`）；中文标题留在文件内的 `# ` 行。
-- **单条正文控制在 40 行以内**；超过就说明它该是一篇 `research/` 或 `reports/` 文档，日志里只留结论 + 链接。
-- 日志不归档、不进 `docs/README.md`（索引本身已按日期分页）。
-- 历史：2026-09-26 由 137 KB 单体 `devlog.md` → 月分片 → **34 个一条一文件**（自 `2026-08-15-nsis-extraction-and-7z-perf.md` 起）。
+  首行 `## <YYYY-MM-DD> <中文主题>`；sha 用反引号列在正文行（纯文档改动若条目与所记改动同属一个提交，
+  写「本条目所在提交」并不列 sha——唯一无法自引的情形）；结论/坑/验证各一句。
+  说不完就写成 `research/` 或 `reports/` 文档，日志只留结论 + 链接（超 6 行即是这个信号）。
+- **无索引**：按月文件本身有序。生成器 `scripts/devlog-index.mjs` 已删除（2026-12-06）；
+  `docs/devlog/README.md` 保留为那 94 条历史的**冻结快照**，不再重生成、也不再登记新条目。
+- 日志不归档、不进 `docs/README.md`。
+- 历史：2026-09-26 由 137 KB 单体 `devlog.md` → 月分片 → 一条一文件（94 条，57 条提交）；
+  2026-12-06 一条一文件 → 按月一文件（每条 ≤6 行、随主题提交）。
 
 ## R8 脚本
 

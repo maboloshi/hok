@@ -17,7 +17,7 @@ Updated: 2026-10-07
 - **分层**：CLI 层只做参数/渲染/调度（[[hok-code-organization]]）；库层不写 stdout，走 `Session::output()` / 事件。
 - **新 FFI**：`unsafe_code = deny` + 逐点豁免 ⇒ 新增 `extern` 必须同步登记
   [`active/audit/unsafe-audit.md`](../audit/unsafe-audit.md)。
-- **提交**：一项一提交（代码 + 该主题文档回填）；devlog 条目自成收尾提交（引用该主题 sha）。
+- **提交**：一项一提交（代码 + 该主题文档回填 + 当月日志条目；日志格式见 [`docs/AGENTS.md`](../../../docs/AGENTS.md) R7）。
 - **门禁**：`cargo test`、文件级 `rustfmt --edition 2024 --check`（不带 `skip_children`）、
   `cargo clippy --workspace --all-targets -- -D warnings`（见 [[hok-rust-gate-practice]]）。
 

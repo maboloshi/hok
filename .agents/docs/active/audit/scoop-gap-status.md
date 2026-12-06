@@ -1,7 +1,7 @@
 # Scoop 对标差距 —— 现状与修复进度
 
 > **这是什么**：与官方 Scoop 对标的**逐项现状**（P0/P1/P2/P3 的 ✅/⏸ 与依据）。
-> **方法论与入口**见技能 [[scoop-gap-audit]]；**逐次落地记录**见 [`devlog/`](../../devlog/)（一条一文件，按日期）。
+> **方法论与入口**见技能 [[scoop-gap-audit]]；**逐次落地记录**见 [`devlog/`](../../devlog/)（2026-12 起按月一文件）。
 > **维护**：每修完一项，改本表那一行 + 写一条 devlog（**不要**把落地记录堆回技能）。
 
 方案 C 全面对标 Scoop 的差距审计（2026-08-10，4 个 explore 子代理，file:line 详见阶段报告）+ 修复进度（2026-08 多轮，已提交）。方法与 manifest 解析单入口专题见技能 [[scoop-gap-audit]]。编号 P0/P1/P2/P3，✅=已修 / ⏸=暂缓或有意不做。
@@ -89,4 +89,3 @@ A/B 批次」，`X8` 随 A8 出清；**C 组（0.6.0 新增语义 4 条）与 D 
 - ⏸ **P2 无影响不动**：`hashExtraction.type`（deprecated）、`installer._comment`、shortcuts 长度、version pattern。
 - ✅ **已验证兼容**：license / psmodule / checkver 全键 / mode 8 枚举 / installer / uninstaller / architecture /
   autoupdate.hash 三形式 / bin 对象 / hook script。
-
