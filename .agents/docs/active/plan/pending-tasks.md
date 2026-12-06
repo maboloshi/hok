@@ -30,8 +30,7 @@ Updated: 2026-12-06
 | **C1** | 官方独有 config 键的**剩余**真缺口 1 个：`show_manifest`（`use_external_7zip` 已于 2026-10-11 判为有意偏离，见 §5；`autostash_on_conflict` 已于 2026-10-09 落地） | 以后 | 单独立案：`show_manifest` 属安装前交互（新增交互面）。入口仍是 `ConfigInner` 加字段 + `set()` match + `list_all` | [`scoop-gap-status.md`](../audit/scoop-gap-status.md) |
 | **MS1** | 安装态解析的**决策后果**仍静默（回落路径本身已于 2026-10-11 在 `cleanup` 可见化）：`load_install_state` 把坏清单当"未安装"、`maybe_fill_upgradable` 当"不可升级" | 以后 | 需要给共享解析器加失败通道并贯穿 `Session`，调用点跨 7+ 模块（health/info/list/session/manifest_source/sync_remove/query）⇒ 单独一条工作流；判据与已覆盖部分见 [`2026-10-11-manifest-parse-visibility.md`](../../devlog/2026-10-11-manifest-parse-visibility.md) | H3 会话记录（2026-10-11） |
 | **UP1** | 上游 hok 变更扫描（每季度 + 上游每次 release） | 下一批 | 触发：`git fetch --no-tags https://github.com/chawyehsu/hok.git main`，对比 `24421ea..FETCH_HEAD` 与 `git diff --stat`；只移植"确有价值的修复"，先过 `investigate-first` 报告再动手；已覆盖项与偏离理由见来源 | [`upstream-hok-resume-2026-10.md`](../../research/upstream-hok-resume-2026-10.md) |
-| **SH2** | shim 诊断未对齐：启动失败仍静默 exit 1；畸形 `.shim` 行被静默跳过（官方打印 `Shim: Could not create process … (error N)` / `malformed line …` 并 exit 1） | 以后 | 触发：需要可诊断的 shim 失败或排查坏 `.shim`。验收：启动失败打印命令 + Win32 错误；畸形行至少 stderr 警告（是否照官方 exit 1 需先拍板——现状更宽容） | [`shim-parity-2026-12.md`](../audit/shim-parity-2026-12.md) |
-| **SH3** | shim 外围能力面：PE `Features:` 能力声明、`hok shim info -v` 的 body 版本/来源展示、`scoop shim update|alter` 等价子命令、shim 模板包（`shim` 配置 + auto refresh）、x86/arm64 模板 | 以后 | 触发：要做"比官方完整的 shim 管理面"。先定规模（只补 update/alter 还是整套模板包）；`Features:` 与 info 展示可独立先行 | 同上 |
+| **SH3** | shim 外围能力面：PE `Features:` 能力声明、`hok shim info -v` 的 body 版本/来源展示、`scoop shim update|alter` 等价子命令、shim 模板包（`shim` 配置 + auto refresh）、x86/arm64 模板 | 以后 | 触发：要做"比官方完整的 shim 管理面"。先定规模（只补 update/alter 还是整套模板包）；`Features:` 与 info 展示可独立先行 | [`shim-parity-2026-12.md`](../audit/shim-parity-2026-12.md) |
 
 ## 3. 进行中
 
