@@ -61,7 +61,7 @@ Hok 是 [Scoop](https://scoop.sh/) 的 Rust CLI 实现，2024-12 上游停更时
 | SQLite 缓存 | `rusqlite`（`bundled`） | 默认编译 bundled 合并源，另有可选的 `winsqlite3` 形状（见 §4） |
 | 序列化 | `serde`, `serde_json`, `json5` | JSON / JSON5 |
 | CLI | `clap`, `clap_complete`, `clap-verbosity-flag` | 参数解析与补全 |
-| 终端 | `crossterm`, `indicatif` | 颜色与进度 |
+| 终端 | `crossterm` | 颜色、光标控制与进度行 |
 | 基础设施 | `anyhow`, `thiserror`, `regex`, `time`, `tokio`, `futures`, `rayon`, `tracing` 等 | `rayon` 仍用于 CPU 密集的桶扫描与清单历史扫描 |
 
 ## 3. 解压后端

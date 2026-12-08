@@ -183,8 +183,8 @@ fn version_delta(old: &str, new: &str) -> String {
 ///
 /// On a terminal the lines are drawn *above* a single live spinner row, so the
 /// progress line never collides with them and the number of live rows stays 1
-/// however many manifests the bucket holds. Off a terminal `indicatif` drops
-/// every write, so the lines go straight to stdout — a piped run must still get
+/// however many manifests the bucket holds. Off a terminal nothing is drawn,
+/// so the lines go straight to stdout — a piped run must still get
 /// the whole report.
 struct ResultSink {
     rows: Option<RowUI>,

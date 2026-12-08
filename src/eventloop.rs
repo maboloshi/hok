@@ -102,7 +102,7 @@ pub fn run_event_loop(
             match event {
                 // PackageDownloadStart: on a terminal swallow so scoop_handler does
                 // not print a separate "downloading..." status line that would sit
-                // below the indicatif DownloadBar row (which starts on
+                // below the DownloadBar row (which starts on
                 // PackageDownloadInfo). Off a TTY there is no bar, so fall through
                 // to the handler, which prints a plain status line instead.
                 Event::PackageDownloadStart => {
@@ -111,7 +111,7 @@ pub fn run_event_loop(
                     }
                 }
 
-                // Download starting: begin the indicatif single-line progress.
+                // Download starting: begin the single-line download progress.
                 // The bar now also owns the inline verification display, so it
                 // is told how many files this batch will hash.
                 Event::PackageDownloadInfo {
@@ -123,7 +123,7 @@ pub fn run_event_loop(
                 }
 
                 // Download progress — push per-package cumulative bytes into the
-                // indicatif single line.
+                // single download line.
                 Event::PackageDownloadProgress(ref ctx) => {
                     dlprogress.update(&ctx.ident, ctx.pkg_done);
                     continue;
@@ -155,7 +155,7 @@ pub fn run_event_loop(
                 }
 
                 // Cache hit while the aggregate bar is live: route it through the
-                // bar so indicatif draws it above the progress row instead of a
+                // bar so it is drawn above the progress row instead of a
                 // plain println that would share (and corrupt) the bar line.
                 Event::PackageCacheHit {
                     ref name,

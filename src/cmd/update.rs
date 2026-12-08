@@ -145,7 +145,7 @@ async fn update_buckets(session: &Session) -> Result<()> {
     // Buckets pull concurrently (bucket::update spawns one task per bucket), so
     // each bucket gets its own spinner row that finishes in place — an inline
     // status/done pair would interleave the "Updating..."/"updated." lines when
-    // buckets finish out of order. In a pipe indicatif draws nothing at all, so
+    // buckets finish out of order. In a pipe nothing is drawn at all, so
     // the same events render as plain lines instead (failures and skips only):
     // a silently failed pull must not look like a successful update.
     let terminal = std::io::stdout().is_terminal();
@@ -212,11 +212,11 @@ async fn update_buckets(session: &Session) -> Result<()> {
 
 /// Refresh the SQLite manifest cache with a single-step spinner.
 ///
-/// On a terminal the refresh spins (`cui::RowUI`, indicatif) and finishes in
+/// On a terminal the refresh spins (`cui::RowUI`) and finishes in
 /// place: `✓ <cache_done>`, `✓ <cache_rebuilt>`, or `✓ <cache_rescanned>`, which
 /// names the buckets that had to be re-scanned. On a non-terminal (piped) it
-/// falls back to the plain `status`/`done` line pair, since indicatif's
-/// `MultiProgress` is hidden and renders nothing when the output is not a TTY.
+/// falls back to the plain `status`/`done` line pair, since nothing is drawn
+/// when the output is not a TTY.
 /// Nothing at all is printed when the SQLite cache is disabled.
 ///
 /// A failed refresh is an error, not a silent one: the cache drops its sync
@@ -279,8 +279,8 @@ fn cache_refresh_message(outcome: &package::manifest_cache::RefreshOutcome) -> S
 /// Maintain the manifest history index with a single-step spinner.
 ///
 /// Same shape as [`refresh_manifest_cache`] — a `cui::RowUI` spinner row on a
-/// terminal, the plain `status`/`done` line pair in a pipe, where indicatif
-/// draws nothing. The row is the step's only feedback, and it earns its place:
+/// terminal, the plain `status`/`done` line pair in a pipe, where nothing is
+/// drawn. The row is the step's only feedback, and it earns its place:
 /// a cold seed of a large bucket takes tens of seconds against milliseconds
 /// once the index is warm (measured on isolated copies: extras 92,616 commits
 /// 22 s on 16 threads and 97 s on one; main 81,453 commits 14 s on 16).

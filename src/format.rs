@@ -70,29 +70,128 @@ pub fn filesize(length: u64) -> String {
 
 // ─── Visual width ───────────────────────────────────────────────────────────
 
+/// Visual width of one character: CJK counts as 2, everything else as 1.
+fn char_width(c: char) -> usize {
+    if c >= '\u{1100}'
+        && (c <= '\u{115F}'
+            || c == '\u{2329}'
+            || c == '\u{232A}'
+            || ('\u{2E80}'..='\u{9FFF}').contains(&c)
+            || ('\u{A000}'..='\u{A4CF}').contains(&c)
+            || ('\u{AC00}'..='\u{D7AF}').contains(&c)
+            || ('\u{F900}'..='\u{FAFF}').contains(&c)
+            || ('\u{FE30}'..='\u{FE6F}').contains(&c)
+            || ('\u{FF01}'..='\u{FF60}').contains(&c)
+            || ('\u{FFE0}'..='\u{FFE6}').contains(&c))
+    {
+        2
+    } else {
+        1
+    }
+}
+
 /// Approximate visual width of a string in a terminal.
 /// CJK characters count as 2, everything else as 1.
+///
+/// Use [`visible_width`] for an already-styled string (one carrying SGR
+/// escapes); this function counts every character, escapes included.
 pub fn visual_width(s: &str) -> usize {
-    s.chars()
-        .map(|c| {
-            if c >= '\u{1100}'
-                && (c <= '\u{115F}'
-                    || c == '\u{2329}'
-                    || c == '\u{232A}'
-                    || ('\u{2E80}'..='\u{9FFF}').contains(&c)
-                    || ('\u{A000}'..='\u{A4CF}').contains(&c)
-                    || ('\u{AC00}'..='\u{D7AF}').contains(&c)
-                    || ('\u{F900}'..='\u{FAFF}').contains(&c)
-                    || ('\u{FE30}'..='\u{FE6F}').contains(&c)
-                    || ('\u{FF01}'..='\u{FF60}').contains(&c)
-                    || ('\u{FFE0}'..='\u{FFE6}').contains(&c))
-            {
-                2
-            } else {
-                1
+    s.chars().map(char_width).sum()
+}
+
+/// Byte index just past the ANSI escape sequence that starts at `start`.
+///
+/// Handles the two shapes a styled line carries: CSI (`ESC [`, ending on the
+/// first byte in `@..=~` — the introducer itself is in that range, so it must
+/// not end the scan) and OSC (`ESC ]`, ending on BEL or `ESC \`). Any other
+/// `ESC x` pair is a two-byte sequence. Returns `None` for an unterminated
+/// sequence, which the caller then treats as plain text.
+fn ansi_end(s: &str, start: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let next = *bytes.get(start + 1)?;
+    match next {
+        b'[' => {
+            let mut i = start + 2;
+            while i < bytes.len() {
+                if (0x40..=0x7e).contains(&bytes[i]) {
+                    return Some(i + 1);
+                }
+                i += 1;
             }
-        })
-        .sum()
+            None
+        }
+        b']' => {
+            let mut i = start + 2;
+            while i < bytes.len() {
+                if bytes[i] == 0x07 {
+                    return Some(i + 1);
+                }
+                if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'\\') {
+                    return Some(i + 2);
+                }
+                i += 1;
+            }
+            None
+        }
+        _ => Some(start + 2),
+    }
+}
+
+/// Visual width of a styled string, skipping ANSI escape sequences.
+pub fn visible_width(s: &str) -> usize {
+    let mut width = 0;
+    let mut i = 0;
+    while i < s.len() {
+        if s.as_bytes()[i] == 0x1b
+            && let Some(end) = ansi_end(s, i)
+        {
+            i = end;
+            continue;
+        }
+        let ch = s[i..].chars().next().expect("i is a char boundary");
+        width += char_width(ch);
+        i += ch.len_utf8();
+    }
+    width
+}
+
+/// Truncate a styled string to at most `width` terminal columns.
+///
+/// ANSI escape sequences pass through without counting toward the width, a
+/// wide (CJK) character that does not fit in the last column is dropped
+/// rather than split, and a cut inside styling gets a trailing reset so the
+/// colour cannot leak into what is printed next. A string that already fits
+/// is returned unchanged.
+pub fn truncate_visual(s: &str, width: usize) -> String {
+    if visible_width(s) <= width {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut column = 0;
+    let mut styled = false;
+    let mut i = 0;
+    while i < s.len() {
+        if s.as_bytes()[i] == 0x1b
+            && let Some(end) = ansi_end(s, i)
+        {
+            styled = true;
+            out.push_str(&s[i..end]);
+            i = end;
+            continue;
+        }
+        let ch = s[i..].chars().next().expect("i is a char boundary");
+        let w = char_width(ch);
+        if column + w > width {
+            break;
+        }
+        column += w;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    if styled {
+        out.push_str("\x1b[0m");
+    }
+    out
 }
 
 /// Pad a string to a target visual width by appending spaces (left-align).
@@ -208,5 +307,49 @@ mod tests {
     #[test]
     fn pad_visual_right_cjk_uses_visual_width() {
         assert_eq!(pad_visual_right("中", 4), "  中");
+    }
+
+    // ── visible_width / truncate_visual ──────────────────────────────────────
+
+    #[test]
+    fn visible_width_skips_sgr_sequences() {
+        assert_eq!(visible_width("\x1b[38;5;6mabc\x1b[0m"), 3);
+        // CJK still counts double once the styling is skipped.
+        assert_eq!(visible_width("\x1b[32m中\x1b[0m"), 2);
+        assert_eq!(visible_width("plain"), 5);
+    }
+
+    #[test]
+    fn truncate_visual_returns_a_fitting_string_unchanged() {
+        // No reset is appended when nothing was cut: the input's own escapes
+        // stay exactly as they were.
+        assert_eq!(
+            truncate_visual("\x1b[32mabc\x1b[0m", 3),
+            "\x1b[32mabc\x1b[0m"
+        );
+        assert_eq!(truncate_visual("abc", 10), "abc");
+    }
+
+    #[test]
+    fn truncate_visual_cuts_ascii_to_the_column_count() {
+        assert_eq!(truncate_visual("abcdef", 3), "abc");
+        assert_eq!(truncate_visual("abcdef", 0), "");
+    }
+
+    #[test]
+    fn truncate_visual_does_not_split_a_wide_character() {
+        // A CJK character needs its full two columns; one leftover column is
+        // left blank instead of splitting the glyph.
+        assert_eq!(truncate_visual("中a", 2), "中");
+        assert_eq!(truncate_visual("中a", 3), "中a");
+        assert_eq!(truncate_visual("中文", 3), "中");
+    }
+
+    #[test]
+    fn truncate_visual_closes_styling_it_cut_into() {
+        assert_eq!(
+            truncate_visual("\x1b[32mabcdef\x1b[0m", 3),
+            "\x1b[32mabc\x1b[0m"
+        );
     }
 }

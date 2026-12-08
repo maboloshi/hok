@@ -73,7 +73,7 @@ group is for, never which version it pins.**
 | SQLite cache | `rusqlite` (`bundled`) | Bundled amalgamation by default, with an opt-in `winsqlite3` shape (§4) |
 | Serialization | `serde`, `serde_json`, `json5` | JSON / JSON5 |
 | CLI | `clap`, `clap_complete`, `clap-verbosity-flag` | Argument parsing and completions |
-| Terminal | `crossterm`, `indicatif` | Colours and progress |
+| Terminal | `crossterm` | Colours, cursor control and progress rows |
 | Infrastructure | `anyhow`, `thiserror`, `regex`, `time`, `tokio`, `futures`, `rayon`, `tracing`, … | `rayon` still parallelizes the CPU-bound bucket and manifest-history scans |
 
 ## 3. Archive backends

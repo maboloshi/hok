@@ -40,8 +40,8 @@ pub struct Args {
 /// On a terminal every old version gets its own spinner row, which finishes in
 /// place as `✓ app: 1.0.0` or `✗ app: 1.0.0 (err)`: the sweep reports each
 /// version as it goes instead of dumping the whole batch at the end, and a
-/// failure stays on the row of the version that failed. In a pipe `indicatif`
-/// draws nothing, so the same lines are rendered from the settled results
+/// failure stays on the row of the version that failed. In a pipe nothing is
+/// drawn, so the same lines are rendered from the settled results
 /// (which also keeps a redirected run in the requested order).
 enum Progress {
     Rich(RowUI),

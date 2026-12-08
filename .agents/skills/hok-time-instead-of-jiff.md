@@ -19,5 +19,5 @@ hok 的时间处理用 **time 0.3**，不是 jiff（Cargo.toml / Cargo.lock 里�
   - **可选组坑**：`(.[subsecond digits:1+])` 以字面量 `.` 开头时，组缺失不跳过而报 `InvalidLiteral`；裸无偏移解析用两个 fallback 格式（无小数/有小数）。
 - features：libscoop = `formatting+parsing+macros+local-offset`（**没有 `well-known` 这个 feature**——Rfc3339 由 formatting/parsing 提供）；根 crate build-deps = `formatting+macros+local-offset`。
 - 调用点：bucket.rs `updated_at`（git 提交秒→本地，走 `format_short_local`，time.rs:91）、bucket.rs `format_last_update`（:842）、package/export.rs（:348/:354）、根 build.rs BUILD_DATE。**冷却（cooldown）机制已整体删除**，别再找 `update_cooldown_remaining`。
-- Cargo.lock 里 `portable-atomic`（indicatif）与 `windows-link`（parking_lot_core ← crossterm→parking_lot，以及 windows-sys 0.61.2）保留，是其他 crate 的既有依赖，勿误删。**本仓 i18n 是自研 `hok-i18n`，Cargo 树里没有 rust-i18n**。
+- Cargo.lock 里 `windows-link`（parking_lot_core ← crossterm→parking_lot，以及 windows-sys 0.61.2）保留，是其他 crate 的既有依赖，勿误删。`portable-atomic` 曾来自 indicatif；indicatif 已移除，再看到旧清单里的它不必去找。**本仓 i18n 是自研 `hok-i18n`，Cargo 树里没有 rust-i18n**。
 - 测试：time.rs 10 个单测（format 结构/截断/Zoned 解析/Z 后缀/裸无偏移含小数/roundtrip 等），全量数以 `cargo test -p libscoop` 实测为准（别照抄历史数字）。

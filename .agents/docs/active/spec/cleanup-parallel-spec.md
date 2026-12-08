@@ -15,7 +15,7 @@
 | 同步 or 后台 | **同步删除到底**，命令返回时删除已完成 |
 | 并行 | **做**，单位 = 旧版本目录，动态队列，`std::thread::scope`（无新依赖） |
 | 并发度 | `min(4, available_parallelism)`（实测 4 线程 4.2–4.4×） |
-| 进度呈现 | indicatif spinner（复用 `cui::RowUI`） |
+| 进度呈现 | 行渲染器 spinner（复用 `cui::RowUI`） |
 
 ## 2. 最终规格
 
@@ -30,7 +30,7 @@
 | 指定 app 无旧版本 | `没有旧版本需要清理。`（dim）；`-v` 时 `✓ app1 已清理干净` |
 | 退出码 | `0`（K2 = 0，与 hok `update` 的 WARN 口径一致） |
 | 顺序 | TTY：按完成顺序收尾；管道：按**输入顺序**缓冲输出（可复现） |
-| 管道模式 | 不画 spinner（indicatif 非 TTY 什么都不画），同一文本按行输出（K3 = 与 TTY 一致）；成功/信息 → stdout，失败/汇总 → stderr |
+| 管道模式 | 不画 spinner（非 TTY 下行渲染器什么都不画），同一文本按行输出（K3 = 与 TTY 一致）；成功/信息 → stdout，失败/汇总 → stderr |
 | 收尾行缩进 | 期望列 0 起（K4）；**实测未实现**——收尾行仍带 2 空格缩进，见 §3.9 |
 | `-g` 阶段头 | 不加（K5，与官方一致）；全局批的失败已在汇总行里点名 |
 | lib 职责 | `CleanupResult` 携带失败明细（ver + msg）；**lib 不再自己打印**，渲染全在 CLI |
@@ -219,7 +219,7 @@ WARN 1 个应用的旧版本未能移除：foxtrot（请关闭占用这些文件
 ```
 （颜色：spinner 青、`✓`/版本绿、`✗`/错误红、`WARN` 黄；上面是去色文本。）
 
-**唯一外观瑕疵（K4 未实现）**：收尾行 `✓ 一切正常！` 走 `output::done`，带 2 空格缩进，而 indicatif 的版本行从列 0 起 ⇒ 比行内容右移两格。修法二选一：收尾行也走行渲染（列 0），或给每行也加 2 空格。
+**唯一外观瑕疵（K4 未实现）**：收尾行 `✓ 一切正常！` 走 `output::done`，带 2 空格缩进，而行渲染器的版本行从列 0 起 ⇒ 比行内容右移两格。修法二选一：收尾行也走行渲染（列 0），或给每行也加 2 空格。
 
 **捕获工具链**（本机实测可用，均在 `.agents/scripts/cleanup-bench/`）：
 - `conpty-capture.rs`：GUI 子系统启动器（`#![windows_subsystem = "windows"]`）+ ConPTY，把真终端收到的 VT 流写文件。**必须是无控制台的 GUI 子系统宿主**——普通控制台宿主会把自己的 std 句柄交给子进程，子进程于是用宿主管道而不是伪控制台（实测子进程报 `[Console]::IsOutputRedirected=True`、输出漏回宿主）；另外 `CreateProcessW` 的 `DllImport` 必须 `CharSet = CharSet.Unicode`（默认 ANSI 编组会把命令行变成乱码 → `CreateProcessW err 2`）。
@@ -245,7 +245,7 @@ WARN 1 个应用的旧版本未能移除：foxtrot（请关闭占用这些文件
 | `src/cui.rs` | 预计零改动（`start`/`set_spin`/`done_with`/`fail`/`finish_all` 已够用） |
 | `locales/{zh,en}.yml` | 废弃 `cleanup_removed_failed`（「…（重启后可重试）」）；新增失败汇总键、成功行标签键；`cleanup_remove_failed` 补「请关闭占用该应用的程序后重试」 |
 | `tests/`、单测 | 新增：并行下结果顺序稳定、失败明细、管道输出与退出码；既有 cleanup 单测随 `CleanupResult` 结构更新 |
-| 依赖 | **无新增**（`std::thread::scope` + 既有 `indicatif`） |
+| 依赖 | **无新增**（`std::thread::scope` + 既有行渲染器） |
 
 ## 6. 风险 / 取舍
 

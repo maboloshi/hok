@@ -318,7 +318,7 @@ pub fn status(msg: impl AsRef<str>) {
 
 /// The dim "  {msg}..." status line as a styled string, without printing.
 ///
-/// Lets a component (e.g. the indicatif download bar `note`) render a status
+/// Lets a component (e.g. the download bar `note`) render a status
 /// line through its own sink while staying visually identical to [`status`].
 ///
 /// The ellipsis is appended only when the localized phrase does not already end

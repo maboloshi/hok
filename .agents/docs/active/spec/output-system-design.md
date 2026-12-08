@@ -55,7 +55,7 @@ libscoop 事件 ──► 统一渲染器 render(semantic_event, verbosity, tty)
 RowUI: start(id,label) / set_bar(id,cur,total) / set_spin(id,msg)
        / done(id) / fail(id,err) / finish_all()
 ```
-- 下载条 + 转圈行共用同一个 MultiProgress，垂直对齐堆叠。
+- 下载条 + 转圈行共用一个行渲染器（`cui::RowEngine`），垂直对齐堆叠。
 - 事件默认只发 start → done/fail 粗粒度；-v 注入细节；进度事件节流 + 仅 TTY。
 
 ## 六、确认闸门（三层可关）
@@ -183,19 +183,21 @@ stderr 只留「整轮运行失败」与用法错误。
 ### 11.5 进度
 
 批量 I/O 命令在 TTY 下于底部维持**一条聚合转圈行**（`checking 3/5`），管道下不出；
-已完成的结果行经 `MultiProgress::println` 从上方滚出。
+已完成的结果行经 `RowUI::println` 从上方滚出（清块 → 打印 → 重绘）。
 
 > 这是对 §八 B「check* 复用 RowUI 逐包并行」的**收窄**：不做「每个清单一行」——
-> `MultiProgress` 会重绘所有未清除的行，整 bucket 几百个清单就是每 tick 几百行重绘（O(N)/tick）。
+> 行渲染器每 tick 都会重绘所有未清除的行，整 bucket 几百个清单就是每 tick 几百行重绘（O(N)/tick）。
 > 单行聚合是 O(1)/tick。
 
 两个必须记住的坑：
 
-1. **`MultiProgress::new()` 画到 stderr**（indicatif 0.18.6 `src/multi.rs:144`）。报告类命令的行**就是**
-   它的输出（§11.3），因此必须用 `ProgressDrawTarget::stdout()` 建（`RowUI::on_stdout`），
-   否则结果行会跟着转圈行进 stderr。
-2. **非 TTY 下 indicatif 把 `MultiProgress::println` 整条丢弃**（目标塌成 `Hidden`），
+1. **`RowUI::new()` 画到 stderr**。报告类命令的行**就是**它的输出（§11.3），因此必须用
+   `RowUI::on_stdout()` 建，否则结果行会跟着转圈行进 stderr。
+2. **非 TTY 下行渲染器什么都不画**（`RowUI` 的所有方法在非终端下都是 no-op），
    所以结果行必须 TTY/管道分路写（同 `BucketRows` 的理由，`src/cui.rs`）。
+
+> 行渲染器每行都以显式 `\r\n` 结束、按当前宽度截断（`format::truncate_visual`，CJK 按 2 列），
+> **不把行补空格撑到终端宽度**——整行撑满会被终端当成软折行，改尺寸重排后复制出来就是一条长行。
 
 ### 11.6 排放顺序
 
@@ -227,7 +229,7 @@ stderr 只留「整轮运行失败」与用法错误。
   （被 `-s` 压掉的清单不发 report）。
 
 三个 `*_line` 都**返回字符串而不打印**：调用方有活跃转圈行时，必须把行交给那条行的 sink
-（`MultiProgress::println`），直接 `println!` 会和它抢终端。这与 `output::status_line` / `status`
+（`RowUI::println`），直接 `println!` 会和它抢终端。这与 `output::status_line` / `status`
 的先例一致。
 
 **先落原语、checkver 第一个用**；兄弟命令在各自专项里改用，不预重构
