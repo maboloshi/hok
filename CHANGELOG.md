@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.4.0](https://github.com/maboloshi/hok/compare/v0.3.0...v0.4.0) (2026-12-09)
+
+本轮把 shim 对齐到 Scoop develop 的 0.6.1 语义（字段上限、启动诊断、能力声明与管理命令），并继续收敛安装引擎、`env`/PATH 与配置发现上的官方偏差。
+
+### Features
+
+* **shim:** 新增 `shim update` / `shim alter`：按目标 PE 子系统刷新原生 stub，被占用的旧 shim 先改名重试；按候选提供者切换全部变体（[788b392](https://github.com/maboloshi/hok/commit/788b392)）
+* **shim:** 新增 shim 模板包：`config shim` 指向已安装包的 `shim.exe`，`shim_auto_refresh` 控制是否立即刷新（[0a12e79](https://github.com/maboloshi/hok/commit/0a12e79)）
+* **shim:** `hok-shim` 用 PE VERSIONINFO 声明 body 能力；`shim info` 改为上游属性列表，`-v` 显示 Body / Features（[c6d0b87](https://github.com/maboloshi/hok/commit/c6d0b87)）
+* **env:** 环境变量写入后广播变更，PATH 处理与官方共用同一组原语（[a3790bd](https://github.com/maboloshi/hok/commit/a3790bd)）
+
+### Bug Fixes
+
+* **hok-shim:** 透传完整命令行，移除 511 单元的静默截断与 2044 单元的第二处断崖（[305c720](https://github.com/maboloshi/hok/commit/305c720)）
+* **hok-shim:** `.shim` 字段与文件按数据定长，`args` 不再展开 `%VAR%`，支持 `env?:` / `env!:` 前缀（[ed4e4f9](https://github.com/maboloshi/hok/commit/ed4e4f9)）
+* **hok-shim:** 启动失败按 0.6.1 格式写 stderr，畸形行改为致命（[6517f99](https://github.com/maboloshi/hok/commit/6517f99)）
+* **cui:** 自绘进度行替代 `indicatif`，避免软换行、重绘闪烁与缩放丢行（[2098489](https://github.com/maboloshi/hok/commit/2098489)）
+* **env,shim:** `env_add_path` / `env_set` / 配置写入的副作用对齐官方；shim 目录持久化进 PATH 并解析 shim 目标（[dba74f2](https://github.com/maboloshi/hok/commit/dba74f2)、[a51181c](https://github.com/maboloshi/hok/commit/a51181c)）
+* **install:** 保留 `.ps1` 钩子并拆分 `$dir`，展开快捷方式参数，大小写不敏感识别压缩格式（[8c10b0f](https://github.com/maboloshi/hok/commit/8c10b0f)、[10ba9ab](https://github.com/maboloshi/hok/commit/10ba9ab)、[a736399](https://github.com/maboloshi/hok/commit/a736399)）
+* **config:** `root` 优先级与 Scoop 配置发现对齐（[df24247](https://github.com/maboloshi/hok/commit/df24247)）
+* **bucket,update:** 增删桶时同步清单缓存，`update` 只在请求时列出当前应用，`bucket known` 用 `list -k` 表格（[47100c4](https://github.com/maboloshi/hok/commit/47100c4)、[5bd1f41](https://github.com/maboloshi/hok/commit/5bd1f41)、[3e10621](https://github.com/maboloshi/hok/commit/3e10621)）
+* **network:** token 链接受 `GH_TOKEN` / `GITHUB_TOKEN`（[37b9d2b](https://github.com/maboloshi/hok/commit/37b9d2b)）
+* **fs:** 删除符号链接时把「不存在」视为成功（[db1c763](https://github.com/maboloshi/hok/commit/db1c763)）
+
+### Build
+
+* MSVC 静态 CRT 标志合并为一张 cfg 目标表（[5ebbb85](https://github.com/maboloshi/hok/commit/5ebbb85)）
+
 ## [0.3.0](https://github.com/maboloshi/hok/compare/v0.2.0...v0.3.0) (2026-10-12)
 
 本轮把一个内置英文输出的同步 CLI，改成了异步运行时 + 全量本地化 + 持久化清单缓存 + 与官方 Scoop 0.6.0 对齐的完整实现（416 个提交）。
