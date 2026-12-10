@@ -448,17 +448,47 @@ pub fn strip_filename(url: &str) -> String {
 /// Error classifying whether a range request is retryable.
 #[derive(Debug)]
 pub enum RangeError {
-    /// Retrying cannot help (HTTP 4xx except 408/429, server ignoring
-    /// `Range`, bad response shape).
+    /// Retrying cannot help (HTTP 4xx except 408/429, bad response shape).
     Final(String),
+    /// The server (or a proxy in front of it) answered `200` to a `Range`
+    /// request, so byte ranges are not available for this URL. Retrying the
+    /// same range cannot help — the whole file has to be fetched as one
+    /// stream instead.
+    NotSupported(String),
+    /// No byte arrived for the stall policy's read timeout. Retryable: the
+    /// caller resumes from the bytes that already landed.
+    Stalled {
+        /// The read timeout that elapsed, in seconds.
+        secs: u64,
+    },
     /// Transport-level, 5xx, 408/429 — safe to retry with backoff.
     Transient(String),
+}
+
+impl RangeError {
+    /// May the caller retry the same range (resuming from the part file)?
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            RangeError::Transient(_) | RangeError::Stalled { .. } => true,
+            RangeError::Final(_) | RangeError::NotSupported(_) => false,
+        }
+    }
+
+    /// Did the server reject byte ranges outright (answered `200`)?
+    pub fn is_ranges_unsupported(&self) -> bool {
+        matches!(self, RangeError::NotSupported(_))
+    }
 }
 
 impl std::fmt::Display for RangeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            RangeError::Final(msg) | RangeError::Transient(msg) => write!(f, "{}", msg),
+            RangeError::Final(msg) | RangeError::NotSupported(msg) | RangeError::Transient(msg) => {
+                write!(f, "{}", msg)
+            }
+            RangeError::Stalled { secs } => {
+                write!(f, "no data for {secs}s (stalled)")
+            }
         }
     }
 }
@@ -609,10 +639,20 @@ impl Network for RealNetwork {
             opts,
         );
 
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| RangeError::Transient(format!("request failed: {e}")))?;
+        let resp = req.send().await.map_err(|e| {
+            // A stalled peer trips the read timeout, which `reqwest` reports
+            // as a plain request error; classify it so the caller can retry
+            // from the part file (and name the failure) instead of treating
+            // it as a transport error with an opaque message.
+            if e.is_timeout()
+                && let Some(stall) = opts.stall
+            {
+                return RangeError::Stalled {
+                    secs: stall.read_secs,
+                };
+            }
+            RangeError::Transient(format!("request failed: {e}"))
+        })?;
         let status = resp.status().as_u16();
         if status == 206 {
             // Guard against 206 responses whose payload starts at a different
@@ -642,8 +682,15 @@ impl Network for RealNetwork {
             while let Some(chunk) = stream.next().await {
                 // A read failure keeps what already landed: the caller resumes
                 // from the part file instead of restarting the range.
-                let chunk =
-                    chunk.map_err(|e| RangeError::Transient(format!("read failed: {e}")))?;
+                let chunk = chunk.map_err(|e| match (e.is_timeout(), opts.stall) {
+                    // Mid-body stall: the bytes that landed stay on disk, so
+                    // this is retryable and reported as a stall, not as an
+                    // opaque "error decoding response body".
+                    (true, Some(stall)) => RangeError::Stalled {
+                        secs: stall.read_secs,
+                    },
+                    _ => RangeError::Transient(format!("read failed: {e}")),
+                })?;
                 file.write_all(&chunk)
                     .map_err(|e| RangeError::Transient(format!("write failed: {e}")))?;
                 if !chunk.is_empty() {
@@ -659,8 +706,10 @@ impl Network for RealNetwork {
             // 5xx, 408/429 — transient, safe to retry with backoff.
             Err(RangeError::Transient(format!("HTTP {status}")))
         } else {
-            // 2xx/3xx that is not 206 (e.g. the server ignored `Range`).
-            Err(RangeError::Final(format!(
+            // 2xx/3xx that is not 206: the server ignored `Range` (a proxy or
+            // CDN in front of it commonly does). Distinct from `Final` — the
+            // caller can still fetch the file as one plain stream.
+            Err(RangeError::NotSupported(format!(
                 "expected 206 Partial Content, got {status} (server ignored Range request)"
             )))
         }

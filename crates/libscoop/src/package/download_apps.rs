@@ -858,6 +858,47 @@ mod tests {
         );
     }
 
+    /// A proxy or CDN that ignores `Range` (answers `200` with the whole
+    /// body) must not make the file undownloadable: the fragmented attempt
+    /// reports "no ranges here" and the file is re-fetched as one plain
+    /// stream. Upstream reaches the same place through its aria2 → default
+    /// downloader fallback (`Scoop/lib/download.ps1:475-499`).
+    #[tokio::test]
+    async fn test_download_apps_falls_back_to_one_stream_when_ranges_are_ignored() {
+        let data: Vec<u8> = (0..8192u32).map(|i| (i % 251) as u8).collect();
+        let mut server = spawn_range_server(data.clone(), 0, 0, true, false, None);
+        let root = crate::test_utils::tmpdir("download_apps_no_ranges");
+        let session = crate::test_utils::test_session(&root);
+        // Force the fragmented path for this small file, so the fallback is
+        // what makes the download succeed.
+        crate::config::set(&session, "aria2-min-split-size", "1k").unwrap();
+        let url = format!("http://{}/app.bin", server.addr);
+        let manifest = write_manifest(&root, "norangeapp", "1.0", &url, &sha256_hex(&data));
+
+        let opts = DownloadOptions {
+            force: false,
+            check_hash: true,
+        };
+        download_apps(&session, &[manifest.to_str().unwrap()], &opts)
+            .await
+            .expect("a range-less server must fall back, not fail");
+        server.shutdown();
+
+        let files = cache_files(&session);
+        assert_eq!(files.len(), 1, "cache files: {:?}", files);
+        let final_file = finalized_cache_file(&files, "norangeapp#")
+            .unwrap_or_else(|| panic!("file was not finalized: {:?}", files));
+        assert_eq!(std::fs::read(final_file).unwrap(), data);
+        // The failed range attempt must not leave a `.parts` directory behind.
+        let leftovers: Vec<_> = std::fs::read_dir(session.config().cache_path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".parts"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover parts: {:?}", leftovers);
+    }
+
     #[tokio::test]
     async fn test_download_apps_hash_mismatch_removes_file() {
         let data = b"download-apps-mismatch".to_vec();

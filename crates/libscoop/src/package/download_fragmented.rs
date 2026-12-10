@@ -14,6 +14,34 @@ use crate::internal::network::{Network, RangeError, RequestOptions};
 
 // ─── Fragmented download ──────────────────────────────────────────────────
 
+/// Why a fragmented download stopped.
+///
+/// `RangesUnsupported` is deliberately distinct from a plain failure: the URL
+/// is still downloadable, just not in byte ranges, so the caller can fall back
+/// to one plain stream instead of failing the file.
+#[derive(Debug)]
+pub(crate) enum FragmentedError {
+    /// The server (or a proxy in front of it) ignored `Range`.
+    RangesUnsupported(String),
+    /// The peer stopped sending and the retries ran out.
+    Stalled {
+        /// The read timeout that elapsed, in seconds.
+        secs: u64,
+    },
+    /// Any other failure, already formatted.
+    Failed(String),
+}
+
+impl FragmentedError {
+    /// The failure text, for the plain `Failed` case.
+    pub fn message(&self) -> String {
+        match self {
+            FragmentedError::RangesUnsupported(msg) | FragmentedError::Failed(msg) => msg.clone(),
+            FragmentedError::Stalled { secs } => format!("no data for {secs}s (stalled)"),
+        }
+    }
+}
+
 /// Download `remote_size` bytes of `url` split into `chunk_count` parallel
 /// ranges, returning the part file paths in ascending range order.
 ///
@@ -23,6 +51,11 @@ use crate::internal::network::{Network, RangeError, RequestOptions};
 /// instead of failing the whole file. Every returned part is verified
 /// complete, and the ranges are checked to tile `[0, remote_size)` with no
 /// gaps or overlaps.
+///
+/// A server that ignores `Range` ends the whole attempt with
+/// [`FragmentedError::RangesUnsupported`] as soon as one chunk reports it: the
+/// caller then fetches the file as one plain stream, which is all such a
+/// server can serve.
 ///
 /// Cooperative cancellation (purity P2): when `token` is cancelled, all
 /// in-flight chunks and the serial fallback abort promptly and an error is
@@ -42,11 +75,11 @@ pub(crate) async fn download_fragmented(
     part_dir: &std::path::Path,
     on_progress: &(dyn Fn(u64) + Sync),
     token: &CancellationToken,
-) -> Result<Vec<PathBuf>, String> {
+) -> Result<Vec<PathBuf>, FragmentedError> {
     // Cooperative cancellation: bail immediately (before creating any part
     // file) when the token is already cancelled.
     if token.is_cancelled() {
-        return Err("download cancelled".to_string());
+        return Err(FragmentedError::Failed("download cancelled".to_string()));
     }
     // Capacity invariant: both the `remote_size / chunk_count` split below and
     // the `buffer_unordered(chunk_count)` fan-out further down require at least
@@ -59,6 +92,9 @@ pub(crate) async fn download_fragmented(
     // per chunk, extended with fallback ranges for failed chunks.
     let mut parts: Vec<(PathBuf, u64, u64)> = Vec::new();
     let failed_ranges = Arc::new(Mutex::new(Vec::<(u64, u64)>::new()));
+    // The first chunk that reports "no byte ranges here"; the whole attempt
+    // gives up on ranges as soon as one chunk sees it.
+    let ranges_unsupported = Arc::new(Mutex::new(None::<String>));
 
     // Build a chunk descriptor per range so owned clones can move into each
     // concurrent task below.
@@ -91,6 +127,7 @@ pub(crate) async fn download_fragmented(
         .map(|(start, end, part_path)| {
             let url = url.to_owned();
             let failed = failed_ranges.clone();
+            let unsupported = ranges_unsupported.clone();
             let cancelled = cancelled_flag.clone();
             let token = token.clone();
             async move {
@@ -109,6 +146,13 @@ pub(crate) async fn download_fragmented(
                     None => {}
                     Some(Err(e)) => {
                         debug!("chunk {}-{} failed: {}", start, end, e);
+                        if e.is_ranges_unsupported() {
+                            let mut slot = unsupported.lock().unwrap();
+                            if slot.is_none() {
+                                *slot = Some(e.to_string());
+                            }
+                            return;
+                        }
                         // Drop the partial part so the fallback re-downloads the
                         // whole range from scratch.
                         let _ = std::fs::remove_file(&part_path);
@@ -126,7 +170,13 @@ pub(crate) async fn download_fragmented(
     // the next run resumes from where the download stopped. Deleting them
     // would throw away the cross-run resume state.
     if cancelled.load(Ordering::SeqCst) || token.is_cancelled() {
-        return Err("download cancelled".to_string());
+        return Err(FragmentedError::Failed("download cancelled".to_string()));
+    }
+
+    // Ranges are unavailable for this URL: the caller falls back to a plain
+    // single-stream download, which is the only thing the server can serve.
+    if let Some(msg) = ranges_unsupported.lock().unwrap().take() {
+        return Err(FragmentedError::RangesUnsupported(msg));
     }
 
     // Re-download failed ranges serially. The more chunks fail, the fewer
@@ -138,9 +188,18 @@ pub(crate) async fn download_fragmented(
         for (idx, (s, e)) in merge_adjacent_ranges(failed).iter().enumerate() {
             let fb_path = part_dir.join(format!("fallback.{}", idx));
             let outcome = tokio::select! {
-                _ = token.cancelled() => Err("download cancelled".to_string()),
+                _ = token.cancelled() => Err(FragmentedError::Failed(
+                    "download cancelled".to_string(),
+                )),
                 res = download_range(net, url, *s, *e, &fb_path, opts, on_progress) => {
-                    res.map_err(|e| format!("fallback download of {}-{} failed: {}", s, e, e))
+                    res.map_err(|err| match err {
+                        RangeError::NotSupported(msg) => FragmentedError::RangesUnsupported(msg),
+                        RangeError::Stalled { secs } => FragmentedError::Stalled { secs },
+                        other => FragmentedError::Failed(format!(
+                            "fallback download of {}-{} failed: {}",
+                            s, e, other
+                        )),
+                    })
                 }
             };
             if let Err(e) = outcome {
@@ -161,28 +220,28 @@ pub(crate) async fn download_fragmented(
     let mut cursor = 0u64;
     for (part, s, e) in &parts {
         if *s != cursor {
-            return Err(format!(
+            return Err(FragmentedError::Failed(format!(
                 "gap in parts: expected range at {}, covered up to {}",
                 s, cursor
-            ));
+            )));
         }
         let expected = e - s + 1;
         let actual = part.metadata().map(|m| m.len()).unwrap_or(0);
         if actual != expected {
-            return Err(format!(
+            return Err(FragmentedError::Failed(format!(
                 "part {} size mismatch: {} != {}",
                 part.display(),
                 actual,
                 expected
-            ));
+            )));
         }
         cursor = e + 1;
     }
     if cursor != remote_size {
-        return Err(format!(
+        return Err(FragmentedError::Failed(format!(
             "parts cover {} bytes, expected {}",
             cursor, remote_size
-        ));
+        )));
     }
 
     Ok(parts.into_iter().map(|(p, _, _)| p).collect())
@@ -213,9 +272,10 @@ const MAX_CHUNK_ATTEMPTS: u32 = 3;
 /// don't retry in lockstep and hammer the server.
 const CHUNK_BACKOFF_BASE_MS: u64 = 500;
 
-// Range-request errors are classified into retryable (Transient) and hard
-// (Final) by the network layer; the retry loop here retries the former with
-// exponential backoff and gives up on the latter.
+// Range-request errors are classified by the network layer: transient
+// failures and stalls are retried with exponential backoff (a stall resumes
+// from the part file), while a hard failure or "no ranges here" ends the
+// attempt for that range.
 
 /// Download `[start, end]` of `url` into `dest`, retrying transient failures
 /// with exponential backoff (up to [`MAX_CHUNK_ATTEMPTS`] attempts).
@@ -235,16 +295,16 @@ async fn download_range(
     dest: &std::path::Path,
     opts: &RequestOptions<'_>,
     on_progress: &(dyn Fn(u64) + Sync),
-) -> Result<(), String> {
+) -> Result<(), RangeError> {
     let mut attempt = 1u32;
     loop {
         match try_download_range(net, url, start, end, dest, opts, on_progress).await {
             Ok(()) => return Ok(()),
             Err(e) => {
-                if attempt >= MAX_CHUNK_ATTEMPTS || matches!(&e, RangeError::Final(_)) {
-                    return Err(e.to_string());
+                if attempt >= MAX_CHUNK_ATTEMPTS || !e.is_retryable() {
+                    return Err(e);
                 }
-                let delay = chunk_retry_delay(attempt);
+                let delay = retry_delay(attempt);
                 debug!(
                     "chunk download failed (attempt {}/{}): {}; retrying in {:?}",
                     attempt, MAX_CHUNK_ATTEMPTS, e, delay
@@ -258,7 +318,7 @@ async fn download_range(
 
 /// Exponential backoff with jitter: `BASE * 2^(attempt-1)` plus a random
 /// offset below `BASE` (derived from the clock to avoid a `rand` dependency).
-fn chunk_retry_delay(attempt: u32) -> std::time::Duration {
+pub(super) fn retry_delay(attempt: u32) -> std::time::Duration {
     let base = CHUNK_BACKOFF_BASE_MS;
     let exp = base * (1u64 << (attempt - 1).min(6));
     let jitter = std::time::SystemTime::now()
@@ -658,7 +718,7 @@ mod tests {
             .unwrap_err();
 
         server.shutdown();
-        assert!(err.contains("500"), "unexpected error: {}", err);
+        assert!(err.to_string().contains("500"), "unexpected error: {}", err);
         // Never more than MAX_CHUNK_ATTEMPTS responses (a spurious pre-request
         // connection drop can consume one attempt, so allow fewer).
         let responses = server.responses.lock().unwrap().clone();
@@ -687,7 +747,7 @@ mod tests {
             .unwrap_err();
 
         server.shutdown();
-        assert!(err.contains("404"), "unexpected error: {}", err);
+        assert!(err.to_string().contains("404"), "unexpected error: {}", err);
         // A 4xx is a hard failure: every response must be 404 and the client
         // must stop after the last one (a spurious pre-request connection drop
         // can consume an attempt, so fewer responses are allowed, but a 404
@@ -724,7 +784,11 @@ mod tests {
             .unwrap_err();
 
         server.shutdown();
-        assert!(err.contains("206"), "unexpected error: {}", err);
+        // A `200` here means "no byte ranges for this URL" — a distinct,
+        // recoverable outcome (the caller re-fetches it as one stream), not a
+        // hard failure.
+        assert!(err.is_ranges_unsupported(), "unexpected error: {}", err);
+        assert!(err.to_string().contains("206"), "unexpected error: {}", err);
         // Hard failure: nothing must be written to the part file.
         assert!(
             !dest.exists(),

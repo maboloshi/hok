@@ -31,7 +31,7 @@ use crate::{Event, Session, error::Fallible, internal};
 use super::{HashString, Package};
 
 pub use super::download_apps::{DownloadOptions, download_apps};
-use super::download_fragmented::download_fragmented;
+use super::download_fragmented::{FragmentedError, download_fragmented};
 pub(crate) use super::download_verify::download_and_verify;
 pub(crate) use super::download_verify::download_and_verify_streamed;
 
@@ -340,6 +340,142 @@ fn verify_inline_file(
     plan.report(session, package, pkg_state);
 }
 
+/// Download one file as a single stream into its `.download` temp file and
+/// promote it to the cache name, resuming from an existing partial when the
+/// remote size is known.
+///
+/// This is both the normal path (unknown-size files, everything below the
+/// fragmentation threshold) and the fallback for a URL whose server or proxy
+/// ignores `Range` — the two cases must behave identically, so they share one
+/// implementation instead of a copy.
+#[allow(clippy::too_many_arguments)]
+async fn download_single_stream(
+    session: &Session,
+    net: &(dyn internal::network::Network + Sync),
+    cache_root: &Path,
+    filename: &str,
+    ident: &str,
+    dlinfo: &FileDownloadInfo<'_>,
+    file_opts: &internal::network::RequestOptions<'_>,
+    pkg_total: u64,
+    pkg_done: Arc<AtomicU64>,
+) -> Fallible<FileFinalize> {
+    let path = cache_root.join(filename);
+    let tmp = cache_root.join(format!("{}.download", filename));
+    let _ = std::fs::remove_file(&path);
+
+    // Resume support: when the total size is known (not estimated) and a
+    // partial `.download` already exists, resume from its current size via a
+    // Range request instead of re-downloading.
+    let known_total = dlinfo.remote_size > 0 && !dlinfo.estimated;
+    let existing_len = tmp.metadata().map(|m| m.len()).unwrap_or(0);
+    let resume_from = if known_total {
+        existing_len.min(dlinfo.remote_size)
+    } else {
+        0
+    };
+
+    // A `.download` already at the full size needs no network transfer —
+    // promote it straight to the cache.
+    if known_total && existing_len == dlinfo.remote_size {
+        return Ok(FileFinalize::Rename { tmp, path });
+    }
+    // Fresh start: drop any stale partial.
+    if resume_from == 0 {
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    let url_str = dlinfo.url.to_owned();
+    let throttle = Arc::new(ProgressThrottle::new());
+    let throttle_h = throttle.clone();
+    let emitter_h = session.emitter();
+    let ident_h = ident.to_owned();
+    let url_h = url_str.clone();
+    let fname_h = filename.to_owned();
+    let total = dlinfo.remote_size;
+    let pkg_done_h = pkg_done.clone();
+    let mut on_progress = move |dlnow: u64| -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        // Clone per call: the future is `move` so it must own its captures.
+        let throttle = throttle_h.clone();
+        let tx = emitter_h.clone();
+        let ident = ident_h.clone();
+        let url = url_h.clone();
+        let filename = fname_h.clone();
+        let pkg_done_here = pkg_done_h.clone();
+        Box::pin(async move {
+            // Throttle to one event per 100 ms (aligned with rake's
+            // THROTTLE_DURATION); force the final event so the bar reaches
+            // 100%.
+            let force = dlnow >= total;
+            if throttle.should_report(force)
+                && let Some(tx) = &tx
+            {
+                let ctx = PackageDownloadProgressContext {
+                    ident,
+                    url,
+                    filename,
+                    dltotal: total,
+                    dlnow,
+                    pkg_total,
+                    pkg_done: pkg_done_here.load(Ordering::Relaxed) + dlnow,
+                };
+                // `send().await` gives backpressure: a slow event loop cannot
+                // silently drop progress.
+                let _ = tx.send(Event::PackageDownloadProgress(ctx)).await;
+            }
+        })
+    };
+
+    let resumable_opts = internal::network::RequestOptions {
+        range_start: resume_from,
+        ..file_opts.clone()
+    };
+    // Race the stream against cooperative Ctrl-C cancellation; on cancel the
+    // partial `.download` file is kept so the next run resumes from here.
+    let cancel = session.cancellation_token();
+    let res = tokio::select! {
+        _ = cancel.cancelled() => Err(crate::error::Error::Custom(
+            "download cancelled".to_owned(),
+        )),
+        res = net.download_stream(&url_str, &resumable_opts, &tmp, &mut on_progress) => {
+            res.map_err(|e| match e {
+                internal::network::DownloadError::Stalled { secs } => {
+                    crate::error::Error::DownloadStalled {
+                        url: url_str.clone(),
+                        stall_secs: secs,
+                    }
+                }
+                // `download_stream` is only called with a stall policy, so a
+                // total-deadline timeout cannot arise here; keep its text
+                // rather than invent a stall budget for it.
+                internal::network::DownloadError::Timeout { secs } => {
+                    crate::error::Error::Custom(format!("download timed out after {secs}s"))
+                }
+                internal::network::DownloadError::Other(reason) => {
+                    crate::error::Error::Custom(reason)
+                }
+            })
+        }
+    };
+    res?;
+
+    // A resumed download must reach the full size — a short 206 would leave a
+    // corrupt part that must not be promoted to cache.
+    if resume_from > 0
+        && known_total
+        && tmp.metadata().map(|m| m.len()).unwrap_or(0) != dlinfo.remote_size
+    {
+        return Err(crate::error::Error::Custom(format!(
+            "short resumed download: {} != {} bytes",
+            tmp.display(),
+            dlinfo.remote_size,
+        )));
+    }
+
+    pkg_done.fetch_add(dlinfo.remote_size, Ordering::Relaxed);
+    Ok(FileFinalize::Rename { tmp, path })
+}
+
 /// Download the files of a single package. Runs on a concurrent task so
 /// multiple packages download in parallel (cross-package concurrency).
 ///
@@ -490,7 +626,7 @@ async fn download_one_package<'a>(
                         ));
                     }
                 };
-                let part_paths = download_fragmented(
+                let part_paths = match download_fragmented(
                     net.as_ref(),
                     &url_str,
                     &file_opts,
@@ -501,7 +637,37 @@ async fn download_one_package<'a>(
                     &session.cancellation_token(),
                 )
                 .await
-                .map_err(crate::error::Error::Custom)?;
+                {
+                    Ok(paths) => paths,
+                    // The server (or a proxy in front of it) does not serve
+                    // byte ranges: fetch this file as one plain stream instead
+                    // of failing a file that is perfectly downloadable.
+                    Err(FragmentedError::RangesUnsupported(reason)) => {
+                        debug!("{reason}; falling back to a single stream for {filename}");
+                        // Range requests cannot complete these parts; drop them
+                        // so the fallback starts from a clean slate.
+                        let _ = std::fs::remove_dir_all(&part_dir);
+                        return download_single_stream(
+                            session,
+                            net.as_ref(),
+                            cache_root,
+                            filename,
+                            &ident,
+                            dlinfo,
+                            &file_opts,
+                            pkg_total,
+                            pkg_done.clone(),
+                        )
+                        .await;
+                    }
+                    Err(FragmentedError::Stalled { secs }) => {
+                        return Err(crate::error::Error::DownloadStalled {
+                            url: url_str,
+                            stall_secs: secs,
+                        });
+                    }
+                    Err(e) => return Err(crate::error::Error::Custom(e.message())),
+                };
 
                 pkg_done.fetch_add(dlinfo.remote_size, Ordering::Relaxed);
                 Ok(FileFinalize::Reassemble {
@@ -509,145 +675,18 @@ async fn download_one_package<'a>(
                     parts: part_paths,
                 })
             } else {
-                // Single download (with resume for known-size files).
-                let path = cache_root.join(filename);
-                let tmp = cache_root.join(format!("{}.download", filename));
-                let _ = std::fs::remove_file(&path);
-
-                // Resume support: when the total size is known (not estimated)
-                // and a partial `.download` already exists, resume from its
-                // current size via a Range request instead of re-downloading.
-                let known_total = dlinfo.remote_size > 0 && !dlinfo.estimated;
-                let existing_len = tmp.metadata().map(|m| m.len()).unwrap_or(0);
-                let resume_from = if known_total {
-                    existing_len.min(dlinfo.remote_size)
-                } else {
-                    0
-                };
-
-                // A `.download` already at the full size needs no network
-                // transfer — promote it straight to the cache.
-                if known_total && existing_len == dlinfo.remote_size {
-                    Ok(FileFinalize::Rename { tmp, path })
-                } else {
-                    // Fresh start: drop any stale partial.
-                    if resume_from == 0 {
-                        let _ = std::fs::remove_file(&tmp);
-                    }
-
-                    let fname = filename.to_owned();
-                    let url_str = dlinfo.url.to_owned();
-                    let dlinfo_total = dlinfo.remote_size;
-                    let pkg_total_here = pkg_total;
-                    let pkg_done_h = pkg_done.clone();
-
-                    // Stream the body (from `resume_from` when resuming)
-                    // through the network capability (reports cumulative bytes
-                    // via on_progress).
-                    let throttle = Arc::new(ProgressThrottle::new());
-                    let throttle_h = throttle.clone();
-                    let emitter_h = emitter.clone();
-                    let ident_h = ident.clone();
-                    let url_h = url_str.clone();
-                    let fname_h = fname.clone();
-                    let mut on_progress =
-                        move |dlnow: u64| -> Pin<Box<dyn Future<Output = ()> + Send>> {
-                            // Clone per call: the future is `move` so it must own
-                            // its captures.
-                            let throttle = throttle_h.clone();
-                            let tx = emitter_h.clone();
-                            let ident = ident_h.clone();
-                            let url = url_h.clone();
-                            let filename = fname_h.clone();
-                            let total = dlinfo_total;
-                            let pkg_done_here = pkg_done_h.clone();
-                            Box::pin(async move {
-                                // Throttle to one event per 100 ms (aligned with
-                                // rake's THROTTLE_DURATION); force the final event
-                                // so the bar reaches 100%.
-                                let force = dlnow >= total;
-                                if throttle.should_report(force)
-                                    && let Some(tx) = &tx
-                                {
-                                    let ctx = PackageDownloadProgressContext {
-                                        ident,
-                                        url,
-                                        filename,
-                                        dltotal: total,
-                                        dlnow,
-                                        pkg_total: pkg_total_here,
-                                        pkg_done: pkg_done_here.load(Ordering::Relaxed) + dlnow,
-                                    };
-                                    // `send().await` gives backpressure: a slow
-                                    // event loop cannot silently drop progress.
-                                    let _ = tx.send(Event::PackageDownloadProgress(ctx)).await;
-                                }
-                            })
-                        };
-
-                    let resumable_opts = internal::network::RequestOptions {
-                        range_start: resume_from,
-                        ..file_opts.clone()
-                    };
-                    // Race the stream against cooperative Ctrl-C cancellation;
-                    // on cancel the partial `.download` file is kept so the
-                    // next run resumes from here.
-                    let cancel = session.cancellation_token();
-                    tokio::select! {
-                        _ = cancel.cancelled() => {
-                            return Err(crate::error::Error::Custom(
-                                "download cancelled".to_owned(),
-                            ));
-                        }
-                        res = net.download_stream(
-                            &url_str,
-                            &resumable_opts,
-                            &tmp,
-                            &mut on_progress,
-                        ) => {
-                            // A timeout carries its deadline so the frontend can
-                            // render "timed out after Ns": reqwest's own text
-                            // ("error sending request for url (...)") hides it
-                            // in the `source()` chain.
-                            res.map_err(|e| match e {
-                                internal::network::DownloadError::Stalled { secs } => {
-                                    crate::error::Error::DownloadStalled {
-                                        url: url_str.clone(),
-                                        stall_secs: secs,
-                                    }
-                                }
-                                // `download_stream` is only called with a stall
-                                // policy, so a total-deadline timeout cannot
-                                // arise here; keep its text rather than invent a
-                                // stall budget for it.
-                                internal::network::DownloadError::Timeout { secs } => {
-                                    crate::error::Error::Custom(format!(
-                                        "download timed out after {secs}s"
-                                    ))
-                                }
-                                internal::network::DownloadError::Other(reason) => {
-                                    crate::error::Error::Custom(reason)
-                                }
-                            })?;
-                            // A resumed download must reach the full size — a
-                            // short 206 would leave a corrupt part that must
-                            // not be promoted to cache.
-                            if resume_from > 0
-                                && tmp.metadata().map(|m| m.len()).unwrap_or(0)
-                                    != dlinfo.remote_size
-                            {
-                                return Err(crate::error::Error::Custom(format!(
-                                    "short resumed download: {} != {} bytes",
-                                    tmp.display(),
-                                    dlinfo.remote_size,
-                                )));
-                            }
-                        }
-                    }
-
-                    pkg_done.fetch_add(dlinfo.remote_size, Ordering::Relaxed);
-                    Ok(FileFinalize::Rename { tmp, path })
-                }
+                download_single_stream(
+                    session,
+                    net.as_ref(),
+                    cache_root,
+                    filename,
+                    &ident,
+                    dlinfo,
+                    &file_opts,
+                    pkg_total,
+                    pkg_done.clone(),
+                )
+                .await
             }
         }
         .await;
