@@ -411,6 +411,7 @@ cmd:
   config_desc_ignore_failures: "Exit successfully after a package fails"
   config_desc_ignore_running_processes: "Proceed while the app is running"
   config_desc_install_during_download: "Install each package as soon as its download finishes"
+  config_desc_max_connections_per_host: "Cap concurrent connections to one host across the whole download batch"
   config_desc_language: "CLI language"
   config_desc_last_update: "Last bucket update"
   config_desc_no_color: "Disable colored output"
@@ -711,6 +712,10 @@ cli_help:
       install_during_download: bool, default false
             Install each package as soon as its own download and hash check finish.
             The rest keep downloading in the background; jobs still bounds concurrency.
+      max_connections_per_host: int, default unset (no batch-wide cap)
+            Cap concurrent connections to any one host across the whole batch.
+            Unset keeps the historical shape: each file splits into
+            aria2-max-connection-per-server chunks, packed jobs at a time.
       language: auto|en|zh, default auto
             CLI language for messages and help text.
       last_update: string, internal

@@ -388,6 +388,16 @@ fn list_all_rows(session: &Session) -> Vec<ConfigRow> {
         ConfigCell::text("false"),
     ));
     rows.push(row(
+        "max_connections_per_host",
+        ConfigCell::text(
+            config
+                .max_connections_per_host()
+                .map(|n| n.to_string())
+                .unwrap_or_default(),
+        ),
+        ConfigCell::text(""),
+    ));
+    rows.push(row(
         "language",
         ConfigCell::text(config.language()),
         ConfigCell::text("auto"),
@@ -571,6 +581,7 @@ fn description(key: &str) -> String {
         "ignore_failures" => hok_i18n::t!("cmd.config_desc_ignore_failures"),
         "ignore_running_processes" => hok_i18n::t!("cmd.config_desc_ignore_running_processes"),
         "install_during_download" => hok_i18n::t!("cmd.config_desc_install_during_download"),
+        "max_connections_per_host" => hok_i18n::t!("cmd.config_desc_max_connections_per_host"),
         "language" => hok_i18n::t!("cmd.config_desc_language"),
         "last_update" => hok_i18n::t!("cmd.config_desc_last_update"),
         "no_color" => hok_i18n::t!("cmd.config_desc_no_color"),
@@ -794,6 +805,7 @@ mod tests {
             "language",
             "last_update",
             "no_color",
+            "max_connections_per_host",
             "confirm",
             "script_engine",
             "no_junction",
@@ -889,6 +901,7 @@ mod tests {
             "ignore_failures",
             "ignore_running_processes",
             "install_during_download",
+            "max_connections_per_host",
             "language",
             "last_update",
             "no_color",

@@ -345,6 +345,13 @@ pub struct ConfigInner {
     #[serde(skip_serializing_if = "Option::is_none")]
     install_during_download: Option<bool>,
 
+    /// Cap on concurrent connections to any one host, across the whole
+    /// download batch. Unset (the default) leaves the historical behaviour:
+    /// `aria2-max-connection-per-server` bounds each file's chunks, and the
+    /// batch can therefore open `jobs × chunk_count` sockets to one host.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_connections_per_host: Option<u32>,
+
     /// Package that provides the shim template (`shim.exe`), upstream's
     /// `shim` setting. Unset means the body embedded in `hok` is used.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -553,6 +560,21 @@ impl Config {
     #[inline]
     pub fn install_during_download(&self) -> bool {
         self.inner.install_during_download.unwrap_or(false)
+    }
+
+    /// Get the `max_connections_per_host` config: the batch-wide cap on
+    /// concurrent connections to one host.
+    ///
+    /// `None` (the default) means no batch-wide cap — `jobs` packages may each
+    /// run their own fragmented download against the same server. A positive
+    /// value caps the whole batch, which is what weak links and rate-limiting
+    /// proxies expect; `0` and negative values are treated as unset.
+    #[inline]
+    pub fn max_connections_per_host(&self) -> Option<usize> {
+        self.inner
+            .max_connections_per_host
+            .map(|n| n as usize)
+            .filter(|n| *n > 0)
     }
 
     /// Get the `ignore_running_processes` config. Defaults to `false`.
@@ -806,6 +828,13 @@ impl Config {
                     Err(_) => return Err(Error::ConfigValueInvalid(value.to_owned())),
                 },
             },
+            "max_connections_per_host" => match is_unset {
+                true => self.inner.max_connections_per_host = None,
+                false => match value.parse::<u32>() {
+                    Ok(v) => self.inner.max_connections_per_host = Some(v),
+                    Err(_) => return Err(Error::ConfigValueInvalid(value.to_owned())),
+                },
+            },
             "ignore_running_processes" => match is_unset {
                 true => self.inner.ignore_running_processes = None,
                 false => match value.parse::<bool>() {
@@ -991,6 +1020,7 @@ impl Default for Config {
             global_path: default::global_path(),
             ignore_failures: Default::default(),
             install_during_download: Default::default(),
+            max_connections_per_host: Default::default(),
             ignore_running_processes: Default::default(),
             shim: Default::default(),
             shim_auto_refresh: Default::default(),
@@ -1325,6 +1355,7 @@ const SETTINGS: &[&str] = &[
     "jobs",
     "language",
     "no_color",
+    "max_connections_per_host",
     "script_engine",
 ];
 

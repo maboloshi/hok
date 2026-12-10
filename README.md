@@ -169,7 +169,7 @@ store yet).
 |-----|------|---------|-------------|
 | `aria2-enabled` | bool | `true` | Enable fragmented downloads (hok's built-in HTTP range splitter) |
 | `aria2-split` | int | `5` | Number of connections used for each fragmented download |
-| `aria2-max-connection-per-server` | int | `5` | Maximum connections to one server, across the whole batch (each fragmented download also splits into at most this many) |
+| `aria2-max-connection-per-server` | int | `5` | Maximum connections to one server per fragmented download |
 | `aria2-min-split-size` | size | `20M` | Minimum file size to trigger fragmented downloads (e.g. `5M`, `10M`); hok defaults to `20M`, official Scoop uses `5M` |
 | `cache_path` | path | `$SCOOP_CACHE` or `<root>/cache` | Download cache directory |
 | `cat_style` | string | *(empty)* | Components passed to `bat --style` when displaying manifests (requires `bat` installed; a value `bat` rejects falls back to plain JSON) |
@@ -183,6 +183,7 @@ store yet).
 | `jobs` | int | `4` | Concurrent package downloads |
 | `language` | `auto`\|`en`\|`zh` | `auto` | CLI language for messages and help text |
 | `last_update` | string | *(empty)* | Timestamp of the last bucket update (written by hok; settable, but normally left alone) |
+| `max_connections_per_host` | int | *(unset)* | Cap concurrent connections to any one host across the whole batch; unset keeps the per-file `aria2-max-connection-per-server` behaviour |
 | `no_color` | bool | `false` | Disable colored output |
 | `confirm` | bool | `false` | Ask for confirmation before an operation that writes |
 | `no_junction` | bool | `false` | Do not use the `current` junction; shims point to version dirs instead |

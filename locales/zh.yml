@@ -411,6 +411,7 @@ cmd:
   config_desc_ignore_failures: "单包失败时仍以成功退出"
   config_desc_ignore_running_processes: "应用运行中仍继续"
   config_desc_install_during_download: "下载完一个包就装一个"
+  config_desc_max_connections_per_host: "整批下载对同一主机的并发连接上限"
   config_desc_language: "CLI 语言"
   config_desc_last_update: "上次仓库更新时间"
   config_desc_no_color: "禁用彩色输出"
@@ -711,6 +712,10 @@ cli_help:
       install_during_download: bool，默认 false
             每个包一下载完（含哈希校验）就立刻安装，其余仍在后台下载；
             并发上限仍由 jobs 控制。
+      max_connections_per_host: int，默认未设置（不限制整批）
+            限制整批下载对同一主机的并发连接数。
+            未设置时保持原行为：每个文件按 aria2-max-connection-per-server
+            分片，按 jobs 个包并发。
       language: auto|en|zh，默认 auto
             消息与帮助文本使用的 CLI 语言。
       last_update: 字符串，内部

@@ -620,13 +620,13 @@ impl Session {
     pub fn network(&self) -> Arc<dyn Network + Send + Sync> {
         self.network
             .get_or_init(|| {
-                // `aria2-max-connection-per-server` is a per-server budget, so
-                // it must bound the whole batch: the downloader's own
-                // `jobs × chunk_count` fan-out would otherwise open that many
-                // sockets to one host, which is what weak links and
-                // rate-limiting proxies punish.
-                let per_host = self.config().aria2_max_connection_per_server() as usize;
-                Arc::new(RealNetwork::new(Some(per_host)))
+                // `max_connections_per_host` is the optional batch-wide cap on
+                // connections to one host. Unset by default, so a batch keeps
+                // the historical shape (`jobs` packages each running their own
+                // fragmented download); set it when a weak link or a
+                // rate-limiting proxy punishes that many sockets.
+                let per_host = self.config().max_connections_per_host();
+                Arc::new(RealNetwork::new(per_host))
             })
             .clone()
     }
