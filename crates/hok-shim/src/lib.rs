@@ -22,14 +22,12 @@
 //! Reads `{exe}.shim` → finds target path → launches with CreateProcessW.
 //! Handles GUI detection, elevation, job object, Ctrl+C forwarding.
 //!
-//! This library crate holds the shared core used by both shim variants:
-//! - `hok-shim` (console subsystem — console targets; the invoking shell
-//!   waits for the shim, so interactive children keep working)
-//! - `hok-shim-gui` (GUI subsystem — GUI targets; no console window on
-//!   double-click, and the shell does not wait, like running the GUI
-//!   program directly)
+//! This library crate holds the shared core of the shim body. hok builds one
+//! image (`hok-shim`, console subsystem) and flips the PE subsystem field for
+//! GUI targets when it writes a shim — the same approach as Scoop's
+//! `Set-PESubsystem` — so there is no second variant to keep in sync.
 //!
-//! The PE entry points and the panic handler live in the bin targets.
+//! The PE entry points and the panic handler live in the bin target.
 
 // `hok-shim` is a `no_std` shim launcher whose whole body is Win32 FFI
 // (CreateProcessW, job objects, GUI detection) — unsafe is inherent here, so

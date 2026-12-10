@@ -1,18 +1,18 @@
 ---
-name: hok-shim-dual-variant
+name: hok-shim-and-shortcuts
 title: hok shim/shortcut 专题
-description: 改 shim 生成/归属判定或快捷方式（.lnk）创建删除时读：console/GUI 双变体选择与 no_std 坑、warn_on_overwrite 与 rm_shim 对齐、备份后缀规则、shortcuts-rs 的 link_flags 覆盖坑。
+description: 改 shim 生成/归属判定或快捷方式（.lnk）创建删除时读：单 body + 按目标 PE 子系统翻转与 no_std 坑、warn_on_overwrite 与 rm_shim 对齐、备份后缀规则、shortcuts-rs 的 link_flags 覆盖坑。
 metadata:
   type: project
 ---
 
 hok shim / shortcut 专题。
 
-## shim 双变体架构（console/GUI 按目标 PE subsystem 选择）
-- `hok-shim`（console subsystem 显式声明）→ console 目标（git/python/reasonix）：shell 等待、交互 stdin 正常
-- `hok-shim-gui`（GUI subsystem）→ GUI 目标（vscode/notepad）：双击无黑框、shell 不等待
-- libscoop `shim.rs add()` 用 `internal::pe::is_gui()`（PE Subsystem @ PE+0x5C）选择变体；未知/读失败默认 console
-- 核心逻辑在 `crates/hok-shim/src/lib.rs`（no_std，entry/exit_process/write_stderr），两个薄 bin；libscoop/build.rs 嵌入 HOK_SHIM_BYTES + HOK_SHIM_GUI_BYTES
+## shim 子系统选择（单 body + 写 shim 时翻转）
+- 只构建一份 `hok-shim`（console 子系统）；GUI 目标写 shim 时把 body（模板包的 `shim.exe` 或内嵌 `HOK_SHIM_BYTES`）的子系统翻成 2（`internal::pe::set_subsystem`，对齐官方 `Set-PESubsystem`）→ 双击无黑框、shell 不等待；console 目标保持 3 → shell 等待、交互 stdin 正常
+- 选择依据：libscoop `shim.rs add()` / `update_shims` 用 `internal::pe::is_gui()`（PE Subsystem @ PE+0x5C）；未知/读失败默认 console
+- 核心逻辑在 `crates/hok-shim/src/lib.rs`（no_std，entry/exit_process/write_stderr），唯一 bin 只是入口/panic handler 薄封装；`libscoop/build.rs` 只嵌入 `HOK_SHIM_BYTES`
+- **别再引入第二个 bin**：两份镜像本来只差 Subsystem 一个字节（`gui_stub_is_the_console_body_with_the_subsystem_flipped` 守住这点），加回 `hok-shim-gui` 只会多一份要同步的 VERSIONINFO 资源与构建
 
 **技术坑（no_std + rust-lld 都踩过）**：
 - `#![no_main]` 自定义入口必须显式 `#![windows_subsystem = "console"]`（否则 "subsystem must be defined"）
@@ -30,5 +30,5 @@ hok shim / shortcut 专题。
 - 测试：shortcut.rs fixtures/wscript_git.lnk + 字节级单测（含 `test_create_shortcut_persists_manifest_args`）；shim.rs 21 个单测
 - **验证快捷方式参数**：用 `WScript.Shell` COM 读 `.lnk` 的 `Arguments` 属性最权威（字节扫描易误读 UTF-16/ANSI 混合段）
 
-**Why:** 双变体选择、零依赖字节扫描、备份后缀=旧包名 都是非显然设计，新会话接手避免重复调研。
-**How to apply:** 接手 shim/shortcut 先读本记忆；官方 scoop 源码本地对照（lib/install.ps1:835 get_app_name / :868 warn_on_overwrite / :887 shim / :199 rm_shim）；涉及 shim 改两个 bin + lib.rs 同步；`internal::pe` 是目标检测唯一入口。
+**Why:** 单 body 翻子系统、零依赖字节扫描、备份后缀=旧包名 都是非显然设计，新会话接手避免重复调研。
+**How to apply:** 接手 shim/shortcut 先读本技能；官方 scoop 源码本地对照（lib/install.ps1:835 get_app_name / :868 warn_on_overwrite / :887 shim / :199 rm_shim，lib/shim.ps1:46 Set-PESubsystem）；改 shim 只动 `src/lib.rs` 或那个 bin；`internal::pe` 是目标检测唯一入口。

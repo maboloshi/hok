@@ -7,37 +7,40 @@ the semantics of the shim bundled by Scoop's `develop` branch
 (`supporting/shims/<arch>/shim.exe`, 0.6.1), so a `.shim` written by either
 package manager behaves the same.
 
-hok ships **two variants** of this binary, differing only by PE subsystem and
-selected from the target program's own subsystem — see [Shim Variants](#shim-variants).
+hok ships **one** body of this binary. GUI targets get a copy whose PE
+`Subsystem` field is flipped when the shim is written, selected from the target
+program's own subsystem — see [Shim Variants](#shim-variants).
 
 ## What it does
 
 When hok installs a package with executables (`.exe`), it:
 
-1. Writes `shims/{name}.exe` with the shim variant matching the target
-   (GUI-subsystem shim for GUI targets, console shim otherwise)
+1. Writes `shims/{name}.exe` from the shim body, with the subsystem matching
+   the target (GUI-subsystem image for GUI targets, console otherwise)
 2. Writes `shims/{name}.shim` with target info
 
 When the user runs `{name}` from the command line, the shim reads the `.shim` file, resolves the path, and launches the real executable.
 
 ## Shim Variants
 
-Two build variants share the same core (`src/lib.rs`, `#![no_std]`) and differ
-only by their PE subsystem:
+The core (`src/lib.rs`, `#![no_std]`) is compiled once; a shim then runs under
+one of two PE subsystems, which is the only difference between the two shapes:
 
-| Variant | Subsystem | Used for | Behavior |
-|---------|-----------|----------|----------|
-| `hok-shim` | console | console apps (`git`, `python`, `reasonix`, …) | The invoking shell **waits** for the shim, so interactive children keep working (stdin is not pre-empted by the shell prompt) |
-| `hok-shim-gui` | GUI | GUI apps (`vscode`, `notepad`, …) | **No console window** on double-click; the shell does **not** wait — same UX as running the GUI program directly |
+| Subsystem | Used for | Behavior |
+|-----------|----------|----------|
+| console | console apps (`git`, `python`, `reasonix`, …) | The invoking shell **waits** for the shim, so interactive children keep working (stdin is not pre-empted by the shell prompt) |
+| GUI | GUI apps (`vscode`, `notepad`, …) | **No console window** on double-click; the shell does **not** wait — same UX as running the GUI program directly |
 
-hok picks the variant at shim-creation time by reading the target's PE
-`Subsystem` field (`2` = GUI, `3` = console). Unknown or unreadable targets
-default to the console variant — conservative, since a console flash on
+hok picks the subsystem at shim-creation time by reading the target's PE
+`Subsystem` field (`2` = GUI, `3` = console), then writes the body with that
+field flipped (`internal::pe::set_subsystem`). Unknown or unreadable targets
+default to the console subsystem — conservative, since a console flash on
 double-click is a lesser evil than breaking interactive console programs.
 
-Scoop's develop shim takes the other route: one template per architecture plus
-a `Set-PESubsystem` rewrite of the copied binary. The end state is the same;
-hok's approach installs an already-correct binary (no PE mutation step).
+This is the route Scoop's develop shim takes as well: one template per
+architecture plus a `Set-PESubsystem` rewrite of the copied binary. The two
+images therefore differ in exactly one byte (the low byte of the field), which
+`gui_stub_is_the_console_body_with_the_subsystem_flipped` pins down.
 
 ## Shim File Format
 
@@ -259,16 +262,15 @@ python scripts/benchmark_shims.py
 cargo build -p hok-shim --release
 ```
 
-The binaries are at `target/release/hok-shim.exe` (console) and
-`target/release/hok-shim-gui.exe` (GUI).
+The binary is at `target/release/hok-shim.exe` (console subsystem); GUI shims
+are produced from it when a shim is written.
 
-`build.rs` compiles `shim.rc.in` into each binary, so a resource compiler must
+`build.rs` compiles `shim.rc.in` into the binary, so a resource compiler must
 be reachable: `rc.exe` (MSVC) or `llvm-rc`, discovered on `PATH`; set `RC` to
 point at one explicitly.
 
 ## Embedding
 
-Since hok 0.2.0, both `hok-shim` variants are automatically built and
-**embedded into `hok.exe`** at compile time via `libscoop/build.rs`
-(`HOK_SHIM_BYTES` / `HOK_SHIM_GUI_BYTES`). No separate build step needed for
-normal usage.
+Since hok 0.2.0, the `hok-shim` body is automatically built and **embedded into
+`hok.exe`** at compile time via `libscoop/build.rs` (`HOK_SHIM_BYTES`). No
+separate build step is needed for normal usage.

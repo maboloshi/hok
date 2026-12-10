@@ -4,17 +4,15 @@ version = "0.4.0"
 edition = "2024"
 description = "Shim launcher for hok"
 
-# The shared core lives in src/lib.rs; the two variants only differ by the
-# PE subsystem:
-# - hok-shim (console)  — console targets, shell waits, interactive works
-# - hok-shim-gui (GUI)  — GUI targets, no console window, shell does not wait
+# The shared core lives in src/lib.rs. hok builds one body (console subsystem)
+# and writes GUI-subsystem shims as a copy with that PE field flipped
+# (upstream's `Set-PESubsystem`), so there is no second binary to build or keep
+# in sync:
+# - console — console targets, shell waits, interactive works
+# - GUI     — the flipped copy: no console window, shell does not wait
 [[bin]]
 name = "hok-shim"
 path = "src/bin/hok-shim.rs"
-
-[[bin]]
-name = "hok-shim-gui"
-path = "src/bin/hok-shim-gui.rs"
 
 # Test probe for the end-to-end argument-forwarding tests in tests/: it writes
 # the argv it received to a file. Never embedded or shipped.

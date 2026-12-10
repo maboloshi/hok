@@ -18,7 +18,7 @@ hok (binary)                         ← repository root crate, src/
 │   ├── Package download, manifest, resolve, sync
 │   ├── Event-driven operation pipeline
 │   └── Shim / shortcut / persist management
-├── hok-shim (shim generation)       ← crates/hok-shim/  (no_std core; console + GUI bins)
+├── hok-shim (shim generation)       ← crates/hok-shim/  (no_std core; one body, GUI shims by subsystem flip)
 ├── hok-i18n (i18n runtime)          ← crates/hok-i18n/  (build-time locale tables + lookup macro)
 └── hok-i18n-derive (i18n derive)    ← crates/hok-i18n-derive/
 ```

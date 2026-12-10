@@ -4,7 +4,7 @@
 //!
 //! 1. Redirect the compiler's CRT memory intrinsics to the shim's own
 //!    implementations (named differently to avoid a duplicate-symbol clash).
-//! 2. Embed a `VERSIONINFO` resource into each binary. The body version and the
+//! 2. Embed a `VERSIONINFO` resource into the binary. The body version and the
 //!    `Features:` list live there because that is where Scoop's `shim info -v`
 //!    reads them from (`lib/shim.ps1` → `Get-ShimFeatures`): the capability
 //!    list must describe what the body in hand actually implements, so a
@@ -30,8 +30,12 @@ use std::process::Command;
 /// the shim does not.
 const FEATURES: &str = "cwd env env-force expand dp0 elevate";
 
-/// The two shipped variants and the resource `InternalName` each one declares.
-const VARIANTS: [&str; 2] = ["hok-shim", "hok-shim-gui"];
+/// The shipped body and the resource `InternalName` it declares.
+///
+/// There is only one: GUI-subsystem shims are this image with the PE subsystem
+/// flipped when written (upstream's `Set-PESubsystem`), so a second build would
+/// only add a resource to keep in sync.
+const VARIANT: &str = "hok-shim";
 
 fn main() {
     // Our memcpy/memset/memcmp implementations (named differently to avoid
@@ -44,8 +48,8 @@ fn main() {
     embed_version_info();
 }
 
-/// Compile the `VERSIONINFO` resource for every variant and hand the resulting
-/// `.res` file to the linker for that binary only.
+/// Compile the `VERSIONINFO` resource and hand the resulting `.res` file to the
+/// linker for the binary only.
 ///
 /// The resource compiler is discovered rather than assumed: `RC` wins when set,
 /// then `rc.exe`, then `llvm-rc.exe`. Both accept the same `/fo <out> <in>`
@@ -70,36 +74,34 @@ fn embed_version_info() {
         )
     });
 
-    for variant in VARIANTS {
-        let rc_text = template
-            .replace("@VERSION@", &version)
-            .replace("@VERSION_COMMA@", &version_commas(&version))
-            .replace("@FEATURES@", FEATURES)
-            .replace("@INTERNAL_NAME@", variant)
-            .replace("@ORIGINAL_FILENAME@", &format!("{variant}.exe"));
-        let rc_path = out_dir.join(format!("{variant}.rc"));
-        let res_path = out_dir.join(format!("{variant}.res"));
-        fs::write(&rc_path, rc_text).expect("write generated .rc");
+    let rc_text = template
+        .replace("@VERSION@", &version)
+        .replace("@VERSION_COMMA@", &version_commas(&version))
+        .replace("@FEATURES@", FEATURES)
+        .replace("@INTERNAL_NAME@", VARIANT)
+        .replace("@ORIGINAL_FILENAME@", &format!("{VARIANT}.exe"));
+    let rc_path = out_dir.join(format!("{VARIANT}.rc"));
+    let res_path = out_dir.join(format!("{VARIANT}.res"));
+    fs::write(&rc_path, rc_text).expect("write generated .rc");
 
-        let output = Command::new(&compiler)
-            .arg("/nologo")
-            .arg("/fo")
-            .arg(&res_path)
-            .arg(&rc_path)
-            .output()
-            .unwrap_or_else(|e| panic!("failed to run {}: {e}", compiler.display()));
-        if !output.status.success() {
-            panic!(
-                "{} failed with {} while compiling {}\n{}",
-                compiler.display(),
-                output.status,
-                rc_path.display(),
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-
-        println!("cargo:rustc-link-arg-bin={variant}={}", res_path.display());
+    let output = Command::new(&compiler)
+        .arg("/nologo")
+        .arg("/fo")
+        .arg(&res_path)
+        .arg(&rc_path)
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run {}: {e}", compiler.display()));
+    if !output.status.success() {
+        panic!(
+            "{} failed with {} while compiling {}\n{}",
+            compiler.display(),
+            output.status,
+            rc_path.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
+
+    println!("cargo:rustc-link-arg-bin={VARIANT}={}", res_path.display());
 
     println!("cargo:rerun-if-changed={}", template_path.display());
     println!("cargo:rerun-if-changed=build.rs");

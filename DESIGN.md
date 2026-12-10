@@ -131,9 +131,10 @@ work — is documented in [`ARCHITECTURE.md`](ARCHITECTURE.md) → Async Runtime
 ## 6. Shim and i18n design
 
 **Native shim.** `hok-shim.exe` replaces the generated `.cmd` wrapper. It is `#![no_std]` with fixed
-buffers and Win32 FFI, embedded into the hok binary, and built as two binaries that differ only in PE
-subsystem: `hok-shim` (console) and `hok-shim-gui` (GUI — no console window, and the shell does not
-wait).
+buffers and Win32 FFI, embedded into the hok binary as a single image (console subsystem). A GUI
+target gets that same image with its PE subsystem field flipped when the shim is written — the route
+upstream Scoop's `Set-PESubsystem` takes — so there is no second build: no console window on
+double-click, and the shell does not wait.
 
 | Implementation | Mean | Overhead | Size |
 |---|---|---|---|

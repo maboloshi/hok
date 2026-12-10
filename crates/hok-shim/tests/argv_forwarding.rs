@@ -1,10 +1,12 @@
-//! End-to-end argument forwarding for both shim variants.
+//! End-to-end argument forwarding for both shim subsystems.
 //!
-//! Each case installs a real `hok-shim{,-gui}.exe` copy as `probe.exe` next to
-//! a `probe.shim` that points at the `argv-echo` probe, runs it with a long
-//! argument list, and compares the arguments the target received with the ones
-//! the test passed in. Regression guard for the old fixed 512-unit buffer that
-//! silently cut every argument list at 511 UTF-16 units.
+//! hok builds one shim body; a GUI-subsystem shim is that image with its PE
+//! `Subsystem` field flipped (upstream's `Set-PESubsystem`), so the GUI case is
+//! generated here from the same bytes. Each case installs a real `probe.exe`
+//! next to a `probe.shim` that points at the `argv-echo` probe, runs it with a
+//! long argument list, and compares the arguments the target received with the
+//! ones the test passed in. Regression guard for the old fixed 512-unit buffer
+//! that silently cut every argument list at 511 UTF-16 units.
 
 #![cfg(windows)]
 
@@ -15,11 +17,16 @@ use std::process::Command;
 
 const ECHO_BIN: &str = env!("CARGO_BIN_EXE_argv-echo");
 
-fn shim_variants() -> [(&'static str, &'static str); 2] {
-    [
-        ("console", env!("CARGO_BIN_EXE_hok-shim")),
-        ("gui", env!("CARGO_BIN_EXE_hok-shim-gui")),
-    ]
+/// `IMAGE_SUBSYSTEM_WINDOWS_GUI`; the shipped body is console (`3`).
+const PE_SUBSYSTEM_GUI: u16 = 2;
+
+/// The shipped console body and the GUI-subsystem copy hok would write.
+fn shim_variants() -> [(&'static str, Vec<u8>); 2] {
+    let console = fs::read(env!("CARGO_BIN_EXE_hok-shim")).expect("read hok-shim");
+    let mut gui = console.clone();
+    let pe_off = u32::from_le_bytes([gui[0x3C], gui[0x3D], gui[0x3E], gui[0x3F]]) as usize;
+    gui[pe_off + 0x5C..pe_off + 0x5E].copy_from_slice(&PE_SUBSYSTEM_GUI.to_le_bytes());
+    [("console", console), ("gui", gui)]
 }
 
 fn probe_dir(name: &str) -> PathBuf {
@@ -29,9 +36,9 @@ fn probe_dir(name: &str) -> PathBuf {
     dir
 }
 
-/// Copy one shim variant to `probe.exe` and write the matching `.shim` file.
-fn install_probe(dir: &Path, shim_exe: &str, shim_body: &str) {
-    fs::copy(shim_exe, dir.join("probe.exe")).expect("copy shim");
+/// Install `shim` as `probe.exe` and write the matching `.shim` file.
+fn install_probe(dir: &Path, shim: &[u8], shim_body: &str) {
+    fs::write(dir.join("probe.exe"), shim).expect("write shim");
     fs::write(dir.join("probe.shim"), shim_body).expect("write .shim");
 }
 
@@ -69,9 +76,9 @@ fn mixed(len: usize) -> String {
         .collect()
 }
 
-fn assert_forwarded(variant: &str, exe: &str, name: &str, shim_args: &str, args: &[String]) {
+fn assert_forwarded(variant: &str, shim: &[u8], name: &str, shim_args: &str, args: &[String]) {
     let dir = probe_dir(&format!("{variant}-{name}"));
-    install_probe(&dir, exe, &probe_shim(shim_args));
+    install_probe(&dir, shim, &probe_shim(shim_args));
     let got = run_probe(&dir, args);
     let mut expected: Vec<String> = Vec::new();
     if !shim_args.is_empty() {
@@ -85,18 +92,18 @@ fn assert_forwarded(variant: &str, exe: &str, name: &str, shim_args: &str, args:
 
 #[test]
 fn forwards_arguments_across_former_cliffs() {
-    for (variant, exe) in shim_variants() {
+    for (variant, shim) in shim_variants() {
         // 511 was the old argument-copy limit; 2044 the old output-buffer limit.
         for len in [511usize, 512, 2043, 2044, 2045, 4096] {
             let args = vec![mixed(len)];
-            assert_forwarded(variant, exe, &format!("len-{len}"), "", &args);
+            assert_forwarded(variant, &shim, &format!("len-{len}"), "", &args);
         }
     }
 }
 
 #[test]
 fn forwards_multiple_long_arguments() {
-    for (variant, exe) in shim_variants() {
+    for (variant, shim) in shim_variants() {
         let args = vec![
             "api".to_owned(),
             "graphql".to_owned(),
@@ -108,22 +115,22 @@ fn forwards_multiple_long_arguments() {
             "first=50".to_owned(),
             mixed(3000),
         ];
-        assert_forwarded(variant, exe, "gh-graphql", "", &args);
+        assert_forwarded(variant, &shim, "gh-graphql", "", &args);
     }
 }
 
 #[test]
 fn forwards_arguments_near_the_windows_limit() {
-    for (variant, exe) in shim_variants() {
+    for (variant, shim) in shim_variants() {
         let args = vec![mixed(16000), "-f".to_owned(), mixed(4000)];
-        assert_forwarded(variant, exe, "long", "", &args);
+        assert_forwarded(variant, &shim, "long", "", &args);
     }
 }
 
 #[test]
 fn forwards_shim_args_before_user_arguments() {
-    for (variant, exe) in shim_variants() {
+    for (variant, shim) in shim_variants() {
         let args = vec![mixed(600)];
-        assert_forwarded(variant, exe, "with-shim-args", "--verbose --all", &args);
+        assert_forwarded(variant, &shim, "with-shim-args", "--verbose --all", &args);
     }
 }

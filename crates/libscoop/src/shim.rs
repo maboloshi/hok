@@ -7,15 +7,14 @@
 //!
 //! # Design
 //!
-//! - **Embedded shim binaries**: The shim launcher is compiled as a
-//!   separate crate (`hok-shim`) in two variants — `hok-shim` (console
-//!   subsystem) and `hok-shim-gui` (GUI subsystem) — and embedded into the
-//!   library at build time via
-//!   `include!(concat!(env!("OUT_DIR"), "/embedded_shim.rs"))`.
-//!   The variant is picked per target from its PE subsystem (see
-//!   [`internal::pe`]): GUI targets get the GUI shim (no console window on
-//!   double-click), everything else the console shim (the shell waits, so
-//!   interactive children keep working).
+//! - **Embedded shim body**: The shim launcher is compiled as a separate crate
+//!   (`hok-shim`) and embedded into the library at build time via
+//!   `include!(concat!(env!("OUT_DIR"), "/embedded_shim.rs"))`. There is one
+//!   body; the subsystem is picked per target from the target's own PE header
+//!   (see [`internal::pe`]) and written into the shim as a flipped copy
+//!   (upstream's `Set-PESubsystem`): GUI targets get a GUI-subsystem image (no
+//!   console window on double-click), everything else keeps the console
+//!   subsystem (the shell waits, so interactive children keep working).
 //! - **Shim info file (`.shim`)**: Alongside each shim, a metadata file is
 //!   written containing the *absolute* target path (upstream's
 //!   `path = "$resolved_path"`), arguments, and shim type. This is
@@ -880,14 +879,13 @@ fn body_info(session: &Session, exe: &Path) -> BodyInfo {
 ///
 /// Upstream compares the body hash against the builtin body and the resolved
 /// template (`Get-ShimBodyHash`), so a shim created from a template package is
-/// reported under that package's name.
+/// reported under that package's name. `body_hash` zeroes the PE subsystem
+/// field, so the flipped GUI copy of the embedded body also reports `bundled`.
 fn body_origin(session: &Session, exe: &Path) -> String {
     let Some(hash) = internal::pe::body_hash(exe) else {
         return "custom".to_owned();
     };
-    if hash == internal::pe::body_hash_bytes(HOK_SHIM_BYTES)
-        || hash == internal::pe::body_hash_bytes(HOK_SHIM_GUI_BYTES)
-    {
+    if hash == internal::pe::body_hash_bytes(HOK_SHIM_BYTES) {
         return "bundled".to_owned();
     }
     if let Some(template) = package_template(session, false)
@@ -1502,29 +1500,21 @@ pub fn refresh_all_shims(session: &Session) -> Fallible<UpdateReport> {
 
 /// The body bytes for a new or refreshed shim.
 ///
-/// Prefers the configured template package's `shim.exe` and flips its PE
-/// subsystem to match the target (upstream's `Set-PESubsystem`), falling back
-/// to the embedded console/GUI variant.
+/// Prefers the configured template package's `shim.exe`, falling back to the
+/// embedded body, then flips the PE subsystem to match the target (upstream's
+/// `Set-PESubsystem`): one body serves both variants.
 fn template_body(session: &Session, gui: bool) -> Vec<u8> {
-    package_template(session, true)
-        .and_then(|template| body_from_template(&template, gui))
-        .unwrap_or_else(|| embedded_body(gui))
+    body_with_subsystem(package_template(session, true).as_deref(), gui)
 }
 
-/// Read a template package's body and flip its subsystem to match the target.
-fn body_from_template(template: &Path, gui: bool) -> Option<Vec<u8>> {
-    let mut bytes = std::fs::read(template).ok()?;
+/// Read the template package's body (or fall back to the embedded one) and flip
+/// its PE subsystem to the target's.
+fn body_with_subsystem(template: Option<&Path>, gui: bool) -> Vec<u8> {
+    let mut bytes = template
+        .and_then(|template| std::fs::read(template).ok())
+        .unwrap_or_else(|| HOK_SHIM_BYTES.to_vec());
     internal::pe::set_subsystem(&mut bytes, if gui { 2 } else { 3 });
-    Some(bytes)
-}
-
-/// The console or GUI body hok embeds.
-fn embedded_body(gui: bool) -> Vec<u8> {
-    if gui {
-        HOK_SHIM_GUI_BYTES.to_vec()
-    } else {
-        HOK_SHIM_BYTES.to_vec()
-    }
+    bytes
 }
 
 /// Resolve the configured template package's `shim.exe`, warning once per
@@ -1654,10 +1644,7 @@ pub fn update_shims(session: &Session, names: &[String]) -> Fallible<UpdateRepor
             // An unreadable target keeps the stub's current flavour, like
             // upstream's `Get-PESubsystem` fallback.
             .unwrap_or_else(|| internal::pe::is_gui(&dest));
-        let body = template
-            .as_deref()
-            .and_then(|template| body_from_template(template, gui))
-            .unwrap_or_else(|| embedded_body(gui));
+        let body = body_with_subsystem(template.as_deref(), gui);
         match replace_stub(&dest, &body) {
             Ok(()) => report.updated += 1,
             Err(_) => report.skipped.push(name.to_owned()),
@@ -2065,6 +2052,48 @@ mod tests {
         );
     }
 
+    /// The embedded body with the GUI subsystem patched in.
+    fn gui_body() -> Vec<u8> {
+        let mut bytes = HOK_SHIM_BYTES.to_vec();
+        internal::pe::set_subsystem(&mut bytes, 2);
+        bytes
+    }
+
+    /// The GUI shim hok writes is the embedded console body with only the PE
+    /// `Subsystem` field flipped (upstream's `Set-PESubsystem`), so one build
+    /// serves both variants.
+    #[test]
+    fn gui_stub_is_the_console_body_with_the_subsystem_flipped() {
+        let gui = gui_body();
+        assert_eq!(gui.len(), HOK_SHIM_BYTES.len());
+        let root = test_utils::tmpdir("shim_gui_body");
+        let path = root.join("gui.exe");
+        std::fs::write(&path, &gui).unwrap();
+        assert!(
+            internal::pe::is_gui(&path),
+            "GUI stub must be GUI-subsystem"
+        );
+        assert_eq!(
+            internal::pe::body_hash(&path).unwrap(),
+            internal::pe::body_hash_bytes(HOK_SHIM_BYTES)
+        );
+        // Console (3) → GUI (2) changes the low byte of the field only.
+        let pe_off = u32::from_le_bytes([
+            HOK_SHIM_BYTES[0x3C],
+            HOK_SHIM_BYTES[0x3D],
+            HOK_SHIM_BYTES[0x3E],
+            HOK_SHIM_BYTES[0x3F],
+        ]) as usize;
+        let differing: Vec<usize> = (0..gui.len())
+            .filter(|&at| gui[at] != HOK_SHIM_BYTES[at])
+            .collect();
+        assert_eq!(
+            differing,
+            [pe_off + 0x5C],
+            "only the subsystem field differs"
+        );
+    }
+
     #[test]
     fn test_add_exe_shim_picks_variant_by_subsystem() {
         // GUI target (PE subsystem 2) → GUI-subsystem shim variant: no
@@ -2077,7 +2106,7 @@ mod tests {
         );
         add(&session, &make_package("foo", r#"[["main.exe", "foo"]]"#)).unwrap();
         let stub = std::fs::read(root.join("shims/foo.exe")).unwrap();
-        assert_eq!(stub, HOK_SHIM_GUI_BYTES, "GUI target must get the GUI shim");
+        assert_eq!(stub, gui_body(), "GUI target must get the GUI shim");
 
         // Console target (PE subsystem 3) → console shim variant: the shell
         // waits, so interactive children keep working.
@@ -2643,20 +2672,19 @@ mod tests {
             info.features(),
             ["cwd", "env", "env-force", "expand", "dp0", "elevate"]
         );
-        // The GUI variant declares the same body contract.
-        let gui = internal::pe::version_info_from_bytes(HOK_SHIM_GUI_BYTES)
-            .expect("the embedded GUI shim carries a VERSIONINFO resource");
+        // A GUI shim is the same image with the subsystem flipped, so it
+        // declares the same body contract.
+        let gui = internal::pe::version_info_from_bytes(&gui_body())
+            .expect("the flipped GUI shim carries a VERSIONINFO resource");
         assert_eq!(gui.version(), info.version());
         assert_eq!(gui.features(), info.features());
-        // The two variants are separate builds (different PDB path, subsystem
-        // and checksum), so the origin check compares each against its own
-        // embedded copy rather than treating one as a flipped copy of the
-        // other.
+        // The origin check needs one comparison: `body_hash` zeroes the
+        // subsystem field, so the flipped copy hashes like the console body.
         let root = test_utils::tmpdir("shim_body_variants");
         let session = test_utils::test_session(&root);
         for (name, bytes) in [
-            ("console.exe", HOK_SHIM_BYTES),
-            ("gui.exe", HOK_SHIM_GUI_BYTES),
+            ("console.exe", HOK_SHIM_BYTES.to_vec()),
+            ("gui.exe", gui_body()),
         ] {
             let path = root.join(name);
             std::fs::write(&path, bytes).unwrap();
@@ -2779,10 +2807,7 @@ mod tests {
             std::fs::read(shims.join("console.exe")).unwrap(),
             HOK_SHIM_BYTES
         );
-        assert_eq!(
-            std::fs::read(shims.join("gui.exe")).unwrap(),
-            HOK_SHIM_GUI_BYTES
-        );
+        assert_eq!(std::fs::read(shims.join("gui.exe")).unwrap(), gui_body());
         assert!(!shims.join("script.exe").exists());
     }
 
@@ -2954,7 +2979,7 @@ mod tests {
         install_template(&session, &root, "tpl", &bytes);
 
         assert_eq!(template_body(&session, false), HOK_SHIM_BYTES);
-        assert_eq!(template_body(&session, true), HOK_SHIM_GUI_BYTES);
+        assert_eq!(template_body(&session, true), gui_body());
     }
 
     /// `update_shims` refreshes stubs from the configured template, and a

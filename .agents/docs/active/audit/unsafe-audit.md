@@ -30,7 +30,7 @@ no_std、no alloc 的 Scoop shim 生成器，整个实现就是 Win32 FFI：
   `env:`/`env?:`/裸键的“未设置才生效”，不做写入。所有缓冲的生命周期都在单次 `entry()` 内，无静态/跨线程共享。
 - **分类**：必要 FFI，deny 不现实 → **crate 级 #![allow(unsafe_code)]（方案 B，附理由注释）**
 
-### crates/hok-shim/src/bin/hok-shim.rs / hok-shim-gui.rs（各 4 处）— 必要 FFI
+### crates/hok-shim/src/bin/hok-shim.rs（4 处）— 必要 FFI
 panic handler 调 hok_shim::write_stderr、entry point 调 hok_shim::entry()。
 - **分类**：必要 FFI → 随 crate 一并 #![allow(unsafe_code)]
 

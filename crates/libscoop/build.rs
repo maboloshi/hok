@@ -168,59 +168,50 @@ fn embed_hok_shim() {
     let target_dirs = candidate_target_dirs(&out_dir, workspace_dir);
     println!("cargo:rerun-if-env-changed=CARGO_TARGET_DIR");
 
-    // Two shim variants, selected at shim-creation time by the target's PE
-    // subsystem:
-    // - hok-shim (console)     — console targets; the shell waits for the
-    //   shim so interactive children keep working
-    // - hok-shim-gui (GUI)     — GUI targets; no console window on
-    //   double-click and the shell does not wait
-    let shims = [
-        ("hok-shim", "HOK_SHIM_BYTES"),
-        ("hok-shim-gui", "HOK_SHIM_GUI_BYTES"),
-    ];
-    let mut embedded = String::new();
-    for (stem, const_name) in shims {
-        // CARGO_CFG_TARGET_OS (not cfg!(windows), which is host-based) so a
-        // cross-compile from a non-Windows host embeds the right name.
-        let is_windows_target = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
-        let shim_name = if is_windows_target {
-            format!("{stem}.exe")
-        } else {
-            stem.to_string()
-        };
+    // One shim body. hok writes GUI-subsystem shims as this same image with its
+    // PE subsystem flipped (`shim::template_body`, upstream's
+    // `Set-PESubsystem`), so there is no second build to embed or keep in sync.
+    //
+    // CARGO_CFG_TARGET_OS (not cfg!(windows), which is host-based) so a
+    // cross-compile from a non-Windows host embeds the right name.
+    let is_windows_target = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
+    let shim_name = if is_windows_target {
+        "hok-shim.exe".to_owned()
+    } else {
+        "hok-shim".to_owned()
+    };
 
-        // Prefer the release binary, fall back to debug. Every profile is
-        // probed across every candidate target directory before moving to the
-        // next profile, so "release wins over debug" stays global rather than
-        // becoming per-directory.
-        let mut candidates = Vec::new();
-        for profile in ["release", "debug"] {
-            for dir in &target_dirs {
-                candidates.push(dir.join(profile).join(&shim_name));
-            }
+    // Prefer the release binary, fall back to debug. Every profile is probed
+    // across every candidate target directory before moving to the next
+    // profile, so "release wins over debug" stays global rather than becoming
+    // per-directory.
+    let mut candidates = Vec::new();
+    for profile in ["release", "debug"] {
+        for dir in &target_dirs {
+            candidates.push(dir.join(profile).join(&shim_name));
         }
+    }
 
-        let Some(shim_src) = candidates.iter().find(|p| p.exists()).cloned() else {
-            panic!(
-                "hok-shim binary not found at {}\n  Run `cargo build -p hok-shim` first.",
-                candidates[0].display()
-            );
-        };
+    let Some(shim_src) = candidates.iter().find(|p| p.exists()).cloned() else {
+        panic!(
+            "hok-shim binary not found at {}\n  Run `cargo build -p hok-shim` first.",
+            candidates[0].display()
+        );
+    };
 
-        let shim_dest = Path::new(&out_dir).join(&shim_name);
-        fs::copy(&shim_src, &shim_dest).expect("copy hok-shim to OUT_DIR");
+    let shim_dest = Path::new(&out_dir).join(&shim_name);
+    fs::copy(&shim_src, &shim_dest).expect("copy hok-shim to OUT_DIR");
 
-        // Use include_bytes! on the copy in OUT_DIR (stable at compile time)
-        embedded.push_str(&format!(
-            "pub const {const_name}: &[u8] = include_bytes!({:?});\n",
-            shim_dest.display()
-        ));
+    // Use include_bytes! on the copy in OUT_DIR (stable at compile time).
+    let embedded = format!(
+        "pub const HOK_SHIM_BYTES: &[u8] = include_bytes!({:?});\n",
+        shim_dest.display()
+    );
 
-        // Re-embed whenever any candidate changes (the picked one this run may
-        // differ on the next).
-        for candidate in &candidates {
-            println!("cargo:rerun-if-changed={}", candidate.display());
-        }
+    // Re-embed whenever any candidate changes (the picked one this run may
+    // differ on the next).
+    for candidate in &candidates {
+        println!("cargo:rerun-if-changed={}", candidate.display());
     }
     println!("cargo:rerun-if-changed=build.rs");
 
