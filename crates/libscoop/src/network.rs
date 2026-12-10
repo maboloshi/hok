@@ -87,6 +87,9 @@ pub(crate) struct ScoopRequest {
     token: Option<String>,
     github_accept: bool,
     github_api_version: bool,
+    /// Is this a byte-exact file transfer (may it demand `Content-Encoding:
+    /// identity`)?
+    accept_identity: bool,
 }
 
 impl ScoopRequest {
@@ -121,6 +124,11 @@ impl ScoopRequest {
             },
             github_accept: profile.uses_github_accept(url),
             github_api_version: profile.uses_github_api_version(url),
+            // A download is byte-exact: its `Content-Length`, `Range` offsets
+            // and manifest hash all describe the stored file, so a transparent
+            // gzip decode would silently break all three. Probe profiles
+            // (checkver/checkurls/autoupdate) read text and keep negotiation.
+            accept_identity: profile == HeaderProfile::Download,
         }
     }
 
@@ -147,6 +155,7 @@ impl ScoopRequest {
             token: self.token.as_deref(),
             github_accept: self.github_accept,
             github_api_version: self.github_api_version,
+            accept_identity: self.accept_identity,
             range_start: 0,
         }
     }

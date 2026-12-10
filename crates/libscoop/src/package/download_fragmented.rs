@@ -674,10 +674,12 @@ mod tests {
             timeout_secs: 5,
             ..RequestOptions::default()
         };
-        let mut result = download_range(&RealNetwork, &url, 0, 99, &dest, &opts, &|_| {}).await;
+        let mut result =
+            download_range(&RealNetwork::default(), &url, 0, 99, &dest, &opts, &|_| {}).await;
         if result.is_err() {
             let _ = std::fs::remove_file(&dest);
-            result = download_range(&RealNetwork, &url, 0, 99, &dest, &opts, &|_| {}).await;
+            result =
+                download_range(&RealNetwork::default(), &url, 0, 99, &dest, &opts, &|_| {}).await;
         }
         result.unwrap();
 
@@ -713,7 +715,7 @@ mod tests {
             timeout_secs: 5,
             ..RequestOptions::default()
         };
-        let err = download_range(&RealNetwork, &url, 0, 63, &dest, &opts, &|_| {})
+        let err = download_range(&RealNetwork::default(), &url, 0, 63, &dest, &opts, &|_| {})
             .await
             .unwrap_err();
 
@@ -742,7 +744,7 @@ mod tests {
             timeout_secs: 5,
             ..RequestOptions::default()
         };
-        let err = download_range(&RealNetwork, &url, 0, 63, &dest, &opts, &|_| {})
+        let err = download_range(&RealNetwork::default(), &url, 0, 63, &dest, &opts, &|_| {})
             .await
             .unwrap_err();
 
@@ -779,7 +781,7 @@ mod tests {
             timeout_secs: 5,
             ..RequestOptions::default()
         };
-        let err = download_range(&RealNetwork, &url, 0, 63, &dest, &opts, &|_| {})
+        let err = download_range(&RealNetwork::default(), &url, 0, 63, &dest, &opts, &|_| {})
             .await
             .unwrap_err();
 
@@ -825,7 +827,7 @@ mod tests {
             timeout_secs: 5,
             ..RequestOptions::default()
         };
-        download_range(&RealNetwork, &url, 0, 99, &dest, &opts, &|_| {})
+        download_range(&RealNetwork::default(), &url, 0, 99, &dest, &opts, &|_| {})
             .await
             .unwrap();
 
@@ -857,7 +859,7 @@ mod tests {
             timeout_secs: 5,
             ..RequestOptions::default()
         };
-        download_range(&RealNetwork, &url, 0, 99, &dest, &opts, &|_| {})
+        download_range(&RealNetwork::default(), &url, 0, 99, &dest, &opts, &|_| {})
             .await
             .unwrap();
 
@@ -878,10 +880,12 @@ mod tests {
             timeout_secs: 5,
             ..RequestOptions::default()
         };
-        let mut result = download_range(&RealNetwork, &url, 0, 63, &dest, &opts, &|_| {}).await;
+        let mut result =
+            download_range(&RealNetwork::default(), &url, 0, 63, &dest, &opts, &|_| {}).await;
         if result.is_err() {
             let _ = std::fs::remove_file(&dest);
-            result = download_range(&RealNetwork, &url, 0, 63, &dest, &opts, &|_| {}).await;
+            result =
+                download_range(&RealNetwork::default(), &url, 0, 63, &dest, &opts, &|_| {}).await;
         }
         result.unwrap();
 
@@ -917,10 +921,12 @@ mod tests {
             timeout_secs: 5,
             ..RequestOptions::default()
         };
-        let mut result = download_range(&RealNetwork, &url, 0, 99, &dest, &opts, &|_| {}).await;
+        let mut result =
+            download_range(&RealNetwork::default(), &url, 0, 99, &dest, &opts, &|_| {}).await;
         if result.is_err() {
             let _ = std::fs::remove_file(&dest);
-            result = download_range(&RealNetwork, &url, 0, 99, &dest, &opts, &|_| {}).await;
+            result =
+                download_range(&RealNetwork::default(), &url, 0, 99, &dest, &opts, &|_| {}).await;
         }
         result.unwrap();
 
@@ -971,7 +977,7 @@ mod tests {
             ..RequestOptions::default()
         };
         let mut parts = download_fragmented(
-            &RealNetwork,
+            &RealNetwork::default(),
             &url,
             &opts,
             1000,
@@ -988,7 +994,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&part_dir);
             std::fs::create_dir_all(&part_dir).unwrap();
             parts = download_fragmented(
-                &RealNetwork,
+                &RealNetwork::default(),
                 &url,
                 &opts,
                 1000,
@@ -1040,9 +1046,17 @@ mod tests {
         };
         let total = Arc::new(AtomicU64::new(0));
         let total_h = total.clone();
-        download_range(&RealNetwork, &url, 0, 99, &dest, &opts, &move |n| {
-            total_h.fetch_add(n, Ordering::Relaxed);
-        })
+        download_range(
+            &RealNetwork::default(),
+            &url,
+            0,
+            99,
+            &dest,
+            &opts,
+            &move |n| {
+                total_h.fetch_add(n, Ordering::Relaxed);
+            },
+        )
         .await
         .unwrap();
 
@@ -1068,7 +1082,7 @@ mod tests {
         let total = Arc::new(AtomicU64::new(0));
         let total_h = total.clone();
         let parts = download_fragmented(
-            &RealNetwork,
+            &RealNetwork::default(),
             &url,
             &opts,
             1000,
@@ -1179,7 +1193,7 @@ mod tests {
         };
         let reported = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let reported_h = reported.clone();
-        RealNetwork
+        RealNetwork::default()
             .download_stream(&url, &opts, &dest, &mut move |n| {
                 let reported = reported_h.clone();
                 Box::pin(async move {

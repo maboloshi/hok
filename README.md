@@ -169,7 +169,7 @@ store yet).
 |-----|------|---------|-------------|
 | `aria2-enabled` | bool | `true` | Enable fragmented downloads (hok's built-in HTTP range splitter) |
 | `aria2-split` | int | `5` | Number of connections used for each fragmented download |
-| `aria2-max-connection-per-server` | int | `5` | Maximum connections to one server per download |
+| `aria2-max-connection-per-server` | int | `5` | Maximum connections to one server, across the whole batch (each fragmented download also splits into at most this many) |
 | `aria2-min-split-size` | size | `20M` | Minimum file size to trigger fragmented downloads (e.g. `5M`, `10M`); hok defaults to `20M`, official Scoop uses `5M` |
 | `cache_path` | path | `$SCOOP_CACHE` or `<root>/cache` | Download cache directory |
 | `cat_style` | string | *(empty)* | Components passed to `bat --style` when displaying manifests (requires `bat` installed; a value `bat` rejects falls back to plain JSON) |

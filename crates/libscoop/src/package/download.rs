@@ -123,10 +123,18 @@ impl FileFinalize {
     }
 
     /// Perform the step.
-    fn apply(self) -> Fallible<()> {
+    async fn apply(self) -> Fallible<()> {
         match self {
             FileFinalize::Rename { tmp, path } => Ok(std::fs::rename(tmp, path)?),
-            FileFinalize::Reassemble { path, parts } => reassemble_fragments(&path, &parts),
+            // Reassembly copies every byte of the file; on an async worker that
+            // would hold up the rest of the batch for the length of the copy.
+            FileFinalize::Reassemble { path, parts } => {
+                tokio::task::spawn_blocking(move || reassemble_fragments(&path, &parts))
+                    .await
+                    .map_err(|e| {
+                        crate::error::Error::Custom(format!("reassembly task failed: {e}"))
+                    })?
+            }
         }
     }
 }
@@ -283,9 +291,9 @@ fn verifiable_files(pkg: &Package) -> usize {
 /// with the package's remaining files, mirroring upstream's `continue` after a
 /// failed hash check — a failed package never aborts the batch. Nightly
 /// packages, empty hashes and a disabled check are handled by
-/// [`super::download_verify::verify_one_file`] / the guards here.
+/// [`super::download_verify::hash_file`] / the guards here.
 #[allow(clippy::too_many_arguments)]
-fn verify_inline_file(
+async fn verify_inline_file(
     session: &Session,
     package: &Package,
     filename: &str,
@@ -308,24 +316,44 @@ fn verify_inline_file(
     let Some(idx) = files.iter().position(|f| f == filename) else {
         return;
     };
-    let Some(hash) = hashes.get(idx).copied() else {
+    // `download_hashes` yields references into the manifest; own the value so
+    // the hashing closure below needs no borrow of `package`.
+    let Some(hash) = hashes.get(idx).map(|h| (*h).clone()) else {
         return;
     };
     let urls = package.download_urls();
     let url = urls.get(idx).copied().unwrap_or_default();
     let label = format!("{} ({}/{})", package.name(), idx + 1, files.len());
 
-    match super::download_verify::verify_one_file(session, path, hash, package.name(), url, &label)
-    {
-        Ok(()) => {}
-        Err(e) => {
-            state.errors.push(hok_i18n::t!(
-                "cmd.failed_verify",
-                name = package.name(),
-                error = super::download_verify::verify_error_message(&e)
-            ));
-            state.failed = Some(package.ident());
-        }
+    // An empty hash is upstream's "do not verify this URL": warn and move on.
+    let mut error: Option<crate::Error> = None;
+    if matches!(hash, HashString::Empty) {
+        session
+            .output()
+            .warn(hok_i18n::t!("cmd.no_hash_skip", name = package.name()));
+    } else {
+        super::download_verify::announce_check(session, &label);
+        // Hashing reads the whole file; a multi-GB read on an async worker
+        // would stall every other transfer (and this line's own progress), so
+        // it runs on a blocking task.
+        let path_buf = path.to_path_buf();
+        let name = package.name().to_owned();
+        let url = url.to_owned();
+        error = tokio::task::spawn_blocking(move || {
+            super::download_verify::hash_file(&path_buf, &hash, &name, &url)
+        })
+        .await
+        .map_err(|e| crate::error::Error::Custom(format!("hash task failed: {e}")))
+        .and_then(|r| r)
+        .err();
+    }
+    if let Some(e) = error {
+        state.errors.push(hok_i18n::t!(
+            "cmd.failed_verify",
+            name = package.name(),
+            error = super::download_verify::verify_error_message(&e)
+        ));
+        state.failed = Some(package.ident());
     }
 
     state.done += 1;
@@ -592,7 +620,8 @@ async fn download_one_package<'a>(
                 &cache_root.join(filename),
                 plan,
                 &mut verify_state,
-            );
+            )
+            .await;
             continue;
         }
 
@@ -741,7 +770,7 @@ async fn download_one_package<'a>(
         // siblings still download (upstream verifies per file too,
         // `libexec/scoop-download.ps1:105-135`).
         let error_key = finalize.error_key();
-        if let Err(e) = finalize.apply() {
+        if let Err(e) = finalize.apply().await {
             session
                 .output()
                 .error(hok_i18n::t!(error_key, name = ident.clone(), error = e));
@@ -757,7 +786,8 @@ async fn download_one_package<'a>(
                 &cache_root.join(filename),
                 plan,
                 &mut verify_state,
-            );
+            )
+            .await;
         }
     }
 
@@ -1002,13 +1032,10 @@ impl<'a> PackageSet<'a> {
                 });
             }
             let failed_ident = if tail_verify {
-                super::download_verify::verify_downloads(
-                    session,
-                    &[cache.package],
-                    skip_hash_check,
-                )?
-                .into_iter()
-                .next()
+                super::download_verify::verify_downloads(session, &[cache.package], skip_hash_check)
+                    .await?
+                    .into_iter()
+                    .next()
             } else {
                 None
             };

@@ -618,7 +618,17 @@ impl Session {
     /// Returns a cloneable [`Arc`] so worker threads can share it (a session
     /// itself is `!Sync`).
     pub fn network(&self) -> Arc<dyn Network + Send + Sync> {
-        self.network.get_or_init(|| Arc::new(RealNetwork)).clone()
+        self.network
+            .get_or_init(|| {
+                // `aria2-max-connection-per-server` is a per-server budget, so
+                // it must bound the whole batch: the downloader's own
+                // `jobs × chunk_count` fan-out would otherwise open that many
+                // sockets to one host, which is what weak links and
+                // rate-limiting proxies punish.
+                let per_host = self.config().aria2_max_connection_per_server() as usize;
+                Arc::new(RealNetwork::new(Some(per_host)))
+            })
+            .clone()
     }
 
     /// Inject a custom network implementation.

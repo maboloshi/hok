@@ -19,37 +19,23 @@ use super::manifest::HashString;
 
 // ─── Single-file verification ───────────────────────────────────────────────
 
-/// Hash one cache file against its manifest hash — the single verification
-/// entry point, shared by the inline path (each file as it lands) and the
-/// batched tail pass (cache-only batches).
+/// Announce the file whose hash is about to be read — the event loop folds it
+/// into the download line while the bar owns the terminal.
 ///
-/// An empty hash warns and counts as skipped (upstream `check_hash` in
-/// `lib/download.ps1` warns and continues instead of failing hard); a mismatch
-/// removes the corrupt cache file (`lib/download.ps1:122-125`) and errors. The
-/// per-file progress event is emitted from here so both paths announce the
-/// same item at the same point — while the download bar owns the terminal the
-/// event loop folds these into the line instead of printing them.
-///
-/// `progress` is the `"<name> (i/n)"` label both paths use.
-pub(crate) fn verify_one_file(
-    session: &Session,
-    path: &Path,
-    hash: &HashString,
-    pkg_name: &str,
-    url: &str,
-    progress: &str,
-) -> Fallible<()> {
-    if matches!(hash, HashString::Empty) {
-        session
-            .output()
-            .warn(hok_i18n::t!("cmd.no_hash_skip", name = pkg_name));
-        return Ok(());
-    }
-
+/// Both verification paths announce through here, so a file is reported at the
+/// same point whether it was hashed inline or in the batched tail pass.
+pub(crate) fn announce_check(session: &Session, progress: &str) {
     if let Some(tx) = session.emitter() {
         let _ = tx.try_send(Event::PackageIntegrityCheckProgress(progress.to_owned()));
     }
+}
 
+/// Read `path` and compare it with `hash`, removing the file on a mismatch.
+///
+/// Pure blocking I/O: callers run it on a blocking task so a multi-GB hash
+/// never occupies an async worker (which would stall every other transfer and
+/// the progress line with it).
+pub(crate) fn hash_file(path: &Path, hash: &HashString, pkg_name: &str, url: &str) -> Fallible<()> {
     let mut hasher = internal::hash::ChecksumBuilder::new()
         .algo(hash.algorithm())?
         .build();
@@ -112,7 +98,7 @@ pub(crate) fn verify_error_message(e: &Error) -> String {
 ///
 /// Shared by the install pipeline and the standalone `download` command so
 /// the verification semantics cannot drift between them.
-pub(crate) fn verify_downloads(
+pub(crate) async fn verify_downloads(
     session: &Session,
     packages: &[&Package],
     skip_hash_check: bool,
@@ -131,8 +117,9 @@ pub(crate) fn verify_downloads(
         let _ = tx.try_send(Event::PackageIntegrityCheckStart);
     }
 
-    let config = session.config();
-    let cache_root = config.cache_path();
+    // Copy the path out so the config guard is not held across the awaits
+    // below (hashing runs on blocking tasks).
+    let cache_root = session.config().cache_path().to_path_buf();
 
     for &pkg in packages.iter() {
         if pkg.is_nightly() {
@@ -154,15 +141,30 @@ pub(crate) fn verify_downloads(
         let urls = pkg.download_urls();
         let files_cnt = files.len();
 
-        let result = (|| -> Fallible<()> {
-            for (idx, (filename, hash)) in files.into_iter().zip(hashes).enumerate() {
-                let path = cache_root.join(filename);
-                let url = urls.get(idx).copied().unwrap_or_default();
-                let label = format!("{} ({}/{})", pkg.name(), idx + 1, files_cnt);
-                verify_one_file(session, &path, hash, pkg.name(), url, &label)?;
+        let mut result: Fallible<()> = Ok(());
+        for (idx, (filename, hash)) in files.into_iter().zip(hashes).enumerate() {
+            if matches!(hash, HashString::Empty) {
+                session
+                    .output()
+                    .warn(hok_i18n::t!("cmd.no_hash_skip", name = pkg.name()));
+                continue;
             }
-            Ok(())
-        })();
+            let path = cache_root.join(filename);
+            let url = urls.get(idx).copied().unwrap_or_default().to_owned();
+            let label = format!("{} ({}/{})", pkg.name(), idx + 1, files_cnt);
+            announce_check(session, &label);
+            // Hashing reads the whole file: keep it off the async workers so
+            // the rest of the batch (and the download line) keeps moving.
+            let name = pkg.name().to_owned();
+            let hash = hash.clone();
+            let hashed = tokio::task::spawn_blocking(move || hash_file(&path, &hash, &name, &url))
+                .await
+                .map_err(|e| Error::Custom(format!("hash task failed: {e}")));
+            if let Err(e) = hashed.and_then(|r| r) {
+                result = Err(e);
+                break;
+            }
+        }
 
         if let Err(e) = result {
             failed.insert(pkg.ident());
@@ -237,7 +239,7 @@ pub(crate) async fn download_and_verify(
         .filter(|p| !verified.contains(&p.ident()))
         .collect();
 
-    failed.extend(verify_downloads(session, &ok_pkgs, skip_hash_check)?);
+    failed.extend(verify_downloads(session, &ok_pkgs, skip_hash_check).await?);
     Ok(failed)
 }
 
@@ -262,7 +264,8 @@ pub(crate) async fn download_and_verify_streamed(
             let failed = if skip_hash_check {
                 None
             } else {
-                verify_downloads(session, &[*pkg], skip_hash_check)?
+                verify_downloads(session, &[*pkg], skip_hash_check)
+                    .await?
                     .into_iter()
                     .next()
             };

@@ -18,12 +18,14 @@ use std::future::Future;
 use std::io::Write;
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing::warn;
 
 use futures::StreamExt;
 use reqwest::header::{
-    ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, COOKIE, RANGE, REFERER, USER_AGENT,
+    ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, COOKIE, RANGE, REFERER,
+    USER_AGENT,
 };
 
 // ---------------------------------------------------------------------------
@@ -79,11 +81,18 @@ pub struct RequestOptions<'a> {
     /// `Range: bytes={range_start}-` request (0 = fresh download). Used by the
     /// single-stream path so an interrupted `.download` resumes next run.
     pub range_start: u64,
+    /// Ask for the raw body (`Accept-Encoding: identity`).
+    ///
+    /// Set for byte-exact transfers only: a download's `Content-Length`,
+    /// `Range` offsets and manifest hash all describe the file as stored, so
+    /// transparent gzip decoding (enabled by the `gzip` reqwest feature) would
+    /// make the byte counts and ranges describe a different representation.
+    pub accept_identity: bool,
 }
 
 /// A stall guard for long transfers: how long the connect phase may take and
 /// how long a read may take before the connection counts as stalled.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Stall {
     /// Deadline for establishing the connection.
     pub connect_secs: u64,
@@ -266,6 +275,10 @@ pub(crate) fn apply_headers<'a>(
             req = req.header(k.as_str(), v.as_str());
         }
     }
+    // Last, so a `PRIVATE_HOSTS` override still wins.
+    if opts.accept_identity {
+        req = req.header(ACCEPT_ENCODING, "identity");
+    }
     req
 }
 
@@ -320,22 +333,11 @@ fn parse_headers(headers: &str) -> impl Iterator<Item = (String, String)> + '_ {
 // Public API
 // ---------------------------------------------------------------------------
 
-/// Perform an HTTP HEAD request with full option control.
+/// Perform an HTTP HEAD request against a built client.
 ///
-/// Returns a [`HeadResult`] that always succeeds at the `Result` level —
-/// network errors are captured inside the struct's `error` field.
-pub async fn head(url: &str, opts: &RequestOptions<'_>) -> HeadResult {
-    let client = match build_client(opts) {
-        Ok(c) => c,
-        Err(e) => {
-            return HeadResult {
-                url: url.to_string(),
-                status_code: 0,
-                error: Some(format!("proxy error: {e}")),
-                content_length: None,
-            };
-        }
-    };
+/// Always succeeds at the `Result` level — network errors are captured inside
+/// the struct's `error` field.
+async fn head_with(client: &reqwest::Client, url: &str, opts: &RequestOptions<'_>) -> HeadResult {
     let req = apply_headers(client.head(url), opts);
 
     match req.send().await {
@@ -383,9 +385,12 @@ pub(crate) async fn head_no_redirect(
         .map_err(|e| e.to_string())
 }
 
-/// Download a URL's content as bytes via HTTP GET with full option control.
-pub async fn download(url: &str, opts: &RequestOptions<'_>) -> Result<Vec<u8>, String> {
-    let client = build_client(opts)?;
+/// Download a URL's content as bytes via HTTP GET against a built client.
+async fn download_with(
+    client: &reqwest::Client,
+    url: &str,
+    opts: &RequestOptions<'_>,
+) -> Result<Vec<u8>, String> {
     let req = apply_headers(client.get(url), opts);
 
     let resp = req
@@ -637,17 +642,103 @@ pub trait Network: Send + Sync {
 }
 
 /// Default network implementation wrapping the free functions above.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct RealNetwork;
+///
+/// One `reqwest::Client` per distinct transport policy is kept for the whole
+/// session: building a client per request threw the connection pool away, so
+/// every chunk of every file paid for its own TCP + TLS handshake (a file with
+/// five chunks and one fallback cost up to seven handshakes, each one a fresh
+/// chance to time out behind a corporate proxy).
+#[derive(Debug, Default, Clone)]
+pub struct RealNetwork {
+    /// Built clients, keyed by the transport options that produced them.
+    clients: Arc<Mutex<HashMap<ClientKey, reqwest::Client>>>,
+    /// Per-host connection budget (see [`Self::host_permit`]).
+    host_limit: Option<usize>,
+    /// One semaphore per host, created on first use.
+    host_slots: Arc<Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>>,
+}
+
+/// The transport settings a cached client is built from.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ClientKey {
+    proxy: Option<String>,
+    stall: Option<Stall>,
+    timeout_secs: u64,
+}
+
+impl ClientKey {
+    fn from_opts(opts: &RequestOptions<'_>) -> Self {
+        ClientKey {
+            proxy: opts.proxy.map(str::to_owned),
+            stall: opts.stall,
+            timeout_secs: opts.timeout_secs,
+        }
+    }
+}
+
+impl RealNetwork {
+    /// A network capability that keeps one client per transport policy and,
+    /// when `host_limit` is set, caps concurrent connections to any one host.
+    pub fn new(host_limit: Option<usize>) -> Self {
+        RealNetwork {
+            clients: Arc::new(Mutex::new(HashMap::new())),
+            host_limit: host_limit.filter(|limit| *limit > 0),
+            host_slots: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// A client for this transport policy, reused for the whole session.
+    fn client(&self, opts: &RequestOptions<'_>) -> Result<reqwest::Client, String> {
+        let key = ClientKey::from_opts(opts);
+        if let Some(client) = self.clients.lock().unwrap().get(&key) {
+            return Ok(client.clone());
+        }
+        let client = build_client(opts)?;
+        self.clients.lock().unwrap().insert(key, client.clone());
+        Ok(client)
+    }
+
+    /// Take one connection slot for `url`'s host, when a limit is configured.
+    ///
+    /// A `reqwest::Client`'s own pool limits idle connections, not concurrent
+    /// ones, so without this the batch can open `jobs × chunk_count` sockets to
+    /// one host — the shape weak links and rate-limiting proxies punish.
+    async fn host_permit(&self, url: &str) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let limit = self.host_limit?;
+        let host = reqwest::Url::parse(url).ok()?.host_str()?.to_owned();
+        let slot = {
+            let mut slots = self.host_slots.lock().unwrap();
+            slots
+                .entry(host)
+                .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(limit)))
+                .clone()
+        };
+        slot.acquire_owned().await.ok()
+    }
+}
 
 #[async_trait::async_trait]
 impl Network for RealNetwork {
     async fn head(&self, url: &str, opts: &RequestOptions) -> HeadResult {
-        head(url, opts).await
+        let client = match self.client(opts) {
+            Ok(client) => client,
+            Err(e) => {
+                return HeadResult {
+                    url: url.to_string(),
+                    status_code: 0,
+                    error: Some(format!("proxy error: {e}")),
+                    content_length: None,
+                };
+            }
+        };
+        let _permit = self.host_permit(url).await;
+        head_with(&client, url, opts).await
     }
 
     async fn download(&self, url: &str, opts: &RequestOptions) -> Result<Vec<u8>, String> {
-        download(url, opts).await
+        let client = self.client(opts)?;
+        let _permit = self.host_permit(url).await;
+        download_with(&client, url, opts).await
     }
 
     async fn range_stream(
@@ -659,7 +750,9 @@ impl Network for RealNetwork {
         opts: &RequestOptions,
         on_progress: &(dyn Fn(u64) + Sync),
     ) -> Result<(), RangeError> {
-        let client = build_client(opts).map_err(RangeError::Transient)?;
+        let client = self.client(opts).map_err(RangeError::Transient)?;
+        // Hold the host slot for the whole transfer, not just the handshake.
+        let _permit = self.host_permit(url).await;
         let req = apply_headers(
             client
                 .get(url)
@@ -750,7 +843,9 @@ impl Network for RealNetwork {
         dest: &Path,
         on_progress: &mut ProgressCallback<'_>,
     ) -> Result<(), DownloadError> {
-        let client = build_client(opts).map_err(DownloadError::Other)?;
+        let client = self.client(opts).map_err(DownloadError::Other)?;
+        // Hold the host slot for the whole transfer, not just the handshake.
+        let _permit = self.host_permit(url).await;
         let mut req = apply_headers(client.get(url), opts);
         // Resume from `range_start` (byte 0 = fresh). The Range infra mirrors
         // the fragmented `range_get` path.
@@ -836,7 +931,8 @@ mod tests {
             user_agent: Some("hok-tls-smoke/0.1"),
             ..Default::default()
         };
-        let body = download("https://api.github.com/", &opts)
+        let body = RealNetwork::default()
+            .download("https://api.github.com/", &opts)
             .await
             .expect("HTTPS request must succeed with the configured TLS backend");
         assert!(body.len() > 16, "unexpected body length: {}", body.len());
@@ -875,7 +971,7 @@ mod tests {
         let mut on_progress =
             |_done: u64| -> Pin<Box<dyn Future<Output = ()> + Send>> { Box::pin(async {}) };
 
-        let err = RealNetwork
+        let err = RealNetwork::default()
             .download_stream(
                 &format!("http://{addr}/app.bin"),
                 &opts,
@@ -931,7 +1027,7 @@ mod tests {
         let mut on_progress =
             |_done: u64| -> Pin<Box<dyn Future<Output = ()> + Send>> { Box::pin(async {}) };
 
-        RealNetwork
+        RealNetwork::default()
             .download_stream(
                 &format!("http://{addr}/app.bin"),
                 &opts,
