@@ -4,7 +4,6 @@
 //! exponential backoff, a serial fallback for exhausted ranges, and the
 //! in-process TCP test server used to exercise it.
 
-use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -271,6 +270,11 @@ fn chunk_retry_delay(attempt: u32) -> std::time::Duration {
 
 /// One download attempt for a chunk range; the retry loop lives in
 /// [`download_range`].
+///
+/// The body is streamed straight into the part file, so an attempt that dies
+/// half-way keeps the bytes it already landed and the next attempt resumes
+/// from the part file's own size — the old whole-body-buffered request threw
+/// them away.
 async fn try_download_range(
     net: &(dyn Network + Sync),
     url: &str,
@@ -299,52 +303,21 @@ async fn try_download_range(
     // Determine resume offset; the range request starts from there.
     let resume_start = dest.metadata().ok().map(|m| m.len()).unwrap_or(0);
 
-    // Perform one range request through the network capability. The response
-    // carries the status, Content-Range start offset and the requested slice;
-    // retry / resume / validation logic all lives here (matching the previous
-    // ureq implementation, just routed through the trait).
-    let resp = net.range_get(url, start + resume_start, end, opts).await?;
-
-    // Guard against 206 responses whose payload starts at a different offset
-    // than requested (a broken server that returns `bytes=0-59` for a
-    // `bytes=40-99` request): appending it would corrupt the part file.
-    // A missing `Content-Range` header is tolerated for leniency.
-    if let Some(cr_start) = resp.content_range_start {
-        let expected_start = start + resume_start;
-        if cr_start != expected_start {
-            return Err(RangeError::Transient(format!(
-                "Content-Range starts at {}, expected {} (range {}-{})",
-                cr_start, expected_start, start, end
-            )));
-        }
-    }
-
-    // Open file in append mode if resuming, create if new.
-    let mut file = if resume_start > 0 {
-        std::fs::OpenOptions::new()
-            .append(true)
-            .open(dest)
-            .map_err(|e| RangeError::Transient(e.to_string()))?
-    } else {
-        std::fs::File::create(dest).map_err(|e| RangeError::Transient(e.to_string()))?
-    };
-
-    let written = resp.bytes.len() as u64;
-    file.write_all(&resp.bytes)
-        .map_err(|e| RangeError::Transient(format!("write failed: {}", e)))?;
-    if written > 0 {
-        on_progress(written);
-    }
+    // Stream the remaining slice into the part file. Status handling,
+    // `Content-Range` validation and append-mode writing live in the network
+    // layer; every chunk written reports its own size through `on_progress`, so
+    // each byte is counted once even when the range is fetched in several
+    // attempts.
+    net.range_stream(url, start + resume_start, end, dest, opts, on_progress)
+        .await?;
 
     // Guard against servers that report a 206 but deliver fewer bytes than
     // the range covers (short read or truncated body).
-    if resume_start + written != expected_size {
+    let written = dest.metadata().map(|m| m.len()).unwrap_or(0);
+    if written != expected_size {
         return Err(RangeError::Transient(format!(
             "short chunk: got {} bytes, expected {} (range {}-{})",
-            resume_start + written,
-            expected_size,
-            start,
-            end
+            written, expected_size, start, end
         )));
     }
     Ok(())

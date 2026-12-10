@@ -530,7 +530,7 @@ error:
   cancellation_token_already_set: "Cancellation token already set"
   hash_mismatch: "Hash mismatch"
   hash_mismatch_detail: "Hash mismatch for package '%{name}':\n     Url: %{url}\nExpected: %{expected}\n  Actual: %{actual}"
-  download_timeout: "download '%{url}' timed out after %{secs}s"
+  download_stalled: "download '%{url}' stalled: no data for %{secs}s"
   invalid_cache_file: "Invalid cache file"
   invalid_answer: "invalid answer"
   package_not_found: "Could not find package named '%{name}'"

@@ -530,7 +530,7 @@ error:
   cancellation_token_already_set: "取消令牌已设置"
   hash_mismatch: "哈希不匹配"
   hash_mismatch_detail: "软件包 '%{name}' 哈希不匹配:\n     网址: %{url}\n    预期: %{expected}\n    实际: %{actual}"
-  download_timeout: "下载 '%{url}' 超时（%{secs} 秒）"
+  download_stalled: "下载 '%{url}' 停滞：连续 %{secs} 秒没有收到数据"
   invalid_cache_file: "无效的缓存文件"
   invalid_answer: "无效的回答"
   package_not_found: "找不到名为 '%{name}' 的软件包"

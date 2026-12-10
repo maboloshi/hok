@@ -27,6 +27,18 @@ use crate::{Error, Session, error::Fallible, internal};
 
 pub(crate) use internal::network::HeaderProfile;
 
+/// The stall guard every file transfer uses instead of a total deadline.
+///
+/// Connecting may take up to 10 s, and a transfer is abandoned only when no
+/// byte arrives for 30 s. Upstream has no total cap either (`Timeout` covers
+/// the response head, `ReadWriteTimeout` each read — `lib/download.ps1:127-196`),
+/// so a large file on a slow link is allowed to finish here too; hok used to
+/// kill such a transfer at 120 s of total duration.
+pub(crate) const DOWNLOAD_STALL: internal::network::Stall = internal::network::Stall {
+    connect_secs: 10,
+    read_secs: 30,
+};
+
 /// The GitHub token hok would send, or `None`.
 ///
 /// `Get-GitHubToken` (`lib/download.ps1:589-591`) tries, in order,
@@ -127,6 +139,7 @@ impl ScoopRequest {
         internal::network::RequestOptions {
             proxy: self.proxy.as_deref(),
             timeout_secs,
+            stall: None,
             user_agent: Some(&self.user_agent),
             referer: self.referer.as_deref(),
             cookies: None,
@@ -169,7 +182,10 @@ pub async fn head_url(
 /// `lib/autoupdate.ps1:319`), so none are sent.
 pub async fn download_file(session: &Session, url: &str, dest: &Path) -> Fallible<()> {
     let request = ScoopRequest::for_url(session, url, HeaderProfile::Download);
-    let opts = request.options(120);
+    let opts = internal::network::RequestOptions {
+        stall: Some(DOWNLOAD_STALL),
+        ..request.options(120)
+    };
     let data = session
         .network()
         .download(url, &opts)

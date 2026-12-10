@@ -119,8 +119,8 @@ fn translate_error(err: &libscoop::Error) -> String {
         libscoop::Error::ExtractionFailed(reason) => {
             hok_i18n::t!("error.extraction_failed", reason = reason).to_string()
         }
-        libscoop::Error::DownloadTimedOut { url, timeout_secs } => {
-            hok_i18n::t!("error.download_timeout", url = url, secs = timeout_secs).to_string()
+        libscoop::Error::DownloadStalled { url, stall_secs } => {
+            hok_i18n::t!("error.download_stalled", url = url, secs = stall_secs).to_string()
         }
         // The mismatch's Display is the stable English block (library-facing);
         // the localized block lives with the context, so every user-visible
@@ -196,14 +196,14 @@ mod tests {
     /// `i18n`'s tests, which select `en`/`zh` concurrently); the en/zh key
     /// parity itself is covered by the `locales/{en,zh}.yml` consistency test.
     #[test]
-    fn translate_error_renders_a_download_timeout_with_its_budget() {
-        let err = libscoop::Error::DownloadTimedOut {
+    fn translate_error_renders_a_download_stall_with_its_budget() {
+        let err = libscoop::Error::DownloadStalled {
             url: "http://127.0.0.1:1/app.bin".to_owned(),
-            timeout_secs: 120,
+            stall_secs: 30,
         };
         let text = translate_error(&err);
         assert!(text.contains("http://127.0.0.1:1/app.bin"), "{text}");
-        assert!(text.contains("120"), "{text}");
+        assert!(text.contains("30"), "{text}");
     }
 
     /// A hash mismatch must not fall through to the context's English

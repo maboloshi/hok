@@ -51,7 +51,18 @@ pub struct HeadResult {
 #[derive(Clone, Default)]
 pub struct RequestOptions<'a> {
     pub proxy: Option<&'a str>,
+    /// Total request deadline in seconds — the whole request, including the
+    /// response body. Ignored when [`stall`](Self::stall) is set.
     pub timeout_secs: u64,
+    /// Stall guard instead of a total deadline.
+    ///
+    /// Downloads use this: a total deadline cuts off any transfer that
+    /// legitimately takes longer than the budget (a large file on a slow
+    /// link), while a per-read timeout only fires when the connection really
+    /// stops delivering bytes. Upstream also has no total cap — .NET's
+    /// `Timeout` covers the response head only and `ReadWriteTimeout` each
+    /// read (`lib/download.ps1:127-196`).
+    pub stall: Option<Stall>,
     pub user_agent: Option<&'a str>,
     pub referer: Option<&'a str>,
     pub cookies: Option<&'a HashMap<String, String>>,
@@ -68,6 +79,17 @@ pub struct RequestOptions<'a> {
     /// `Range: bytes={range_start}-` request (0 = fresh download). Used by the
     /// single-stream path so an interrupted `.download` resumes next run.
     pub range_start: u64,
+}
+
+/// A stall guard for long transfers: how long the connect phase may take and
+/// how long a read may take before the connection counts as stalled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stall {
+    /// Deadline for establishing the connection.
+    pub connect_secs: u64,
+    /// Deadline for one read; it resets after every byte that arrives, so a
+    /// slow-but-progressing transfer is never cut off.
+    pub read_secs: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -188,9 +210,17 @@ fn build_client_with_redirects<'a>(
     opts: &RequestOptions<'a>,
     follow: bool,
 ) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder()
-        .timeout(Duration::from_secs(opts.timeout_secs))
-        .danger_accept_invalid_certs(false);
+    let mut builder = reqwest::Client::builder().danger_accept_invalid_certs(false);
+    builder = match opts.stall {
+        // Long transfers: guard the connection, not the whole transfer. A
+        // stalled peer is caught by `read_timeout`; a slow one is allowed to
+        // finish however long it takes.
+        Some(stall) => builder
+            .connect_timeout(Duration::from_secs(stall.connect_secs.max(1)))
+            .read_timeout(Duration::from_secs(stall.read_secs.max(1))),
+        // Short requests (HEAD probes, page/JSON fetches): one total deadline.
+        None => builder.timeout(Duration::from_secs(opts.timeout_secs)),
+    };
     if let Some(proxy_url) = opts.proxy {
         let p = reqwest::Proxy::all(proxy_url).map_err(|e| e.to_string())?;
         builder = builder.proxy(p);
@@ -415,15 +445,6 @@ pub fn strip_filename(url: &str) -> String {
 // Infra trait (network capability)
 // ---------------------------------------------------------------------------
 
-/// Result of a single HTTP range request, with status and optional
-/// `Content-Range` start offset. Used by the fragmented downloader.
-#[derive(Debug, Clone)]
-pub struct RangeResponse {
-    pub status: u16,
-    pub content_range_start: Option<u64>,
-    pub bytes: Vec<u8>,
-}
-
 /// Error classifying whether a range request is retryable.
 #[derive(Debug)]
 pub enum RangeError {
@@ -452,10 +473,16 @@ impl std::fmt::Display for RangeError {
 /// "timed out after Ns" instead of the opaque request error.
 #[derive(Debug, Clone)]
 pub enum DownloadError {
-    /// The configured request deadline (`RequestOptions::timeout_secs`)
-    /// elapsed, either before the response head or mid-body.
+    /// The configured total request deadline (`RequestOptions::timeout_secs`),
+    /// which only applies when no [`Stall`] policy is set.
     Timeout {
         /// The deadline that elapsed, in seconds.
+        secs: u64,
+    },
+    /// No byte arrived for the stall policy's read timeout, so the peer counts
+    /// as stalled (a live transfer is never cut off).
+    Stalled {
+        /// The read timeout that elapsed, in seconds.
         secs: u64,
     },
     /// Any other transport/HTTP/read/write failure, already formatted.
@@ -466,17 +493,31 @@ impl std::fmt::Display for DownloadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             DownloadError::Timeout { secs } => write!(f, "timed out after {secs}s"),
+            DownloadError::Stalled { secs } => write!(f, "no data for {secs}s (stalled)"),
             DownloadError::Other(msg) => write!(f, "{}", msg),
         }
     }
 }
 
 /// Classify a `reqwest` error from a streaming download: timeouts become
-/// [`DownloadError::Timeout`] (the deadline is not visible in the message),
-/// every other failure keeps `prefix` and the error's own text.
-fn classify_download_error(e: &reqwest::Error, prefix: &str, timeout_secs: u64) -> DownloadError {
+/// [`DownloadError::Stalled`] under a stall policy (or
+/// [`DownloadError::Timeout`] without one) — `reqwest`'s own text keeps the
+/// reason in `source()`, so the deadline is not visible in the message.
+/// Every other failure keeps `prefix` and the error's own text.
+fn classify_download_error(
+    e: &reqwest::Error,
+    prefix: &str,
+    opts: &RequestOptions,
+) -> DownloadError {
     if e.is_timeout() {
-        DownloadError::Timeout { secs: timeout_secs }
+        match opts.stall {
+            Some(stall) => DownloadError::Stalled {
+                secs: stall.read_secs,
+            },
+            None => DownloadError::Timeout {
+                secs: opts.timeout_secs,
+            },
+        }
     } else {
         DownloadError::Other(format!("{prefix}: {e}"))
     }
@@ -504,16 +545,23 @@ pub trait Network: Send + Sync {
     /// Download a URL's content as bytes via HTTP GET.
     async fn download(&self, url: &str, opts: &RequestOptions) -> Result<Vec<u8>, String>;
 
-    /// Perform one range request (`bytes={start}-{end}`), returning the
-    /// response status, `Content-Range` start offset and body. The caller
-    /// (fragmented downloader) owns retry/resume/validation logic.
-    async fn range_get(
+    /// Stream one range request (`bytes={start}-{end}`) into `dest`.
+    ///
+    /// `dest` is appended to as chunks arrive, so a failure — including a
+    /// stall — leaves the bytes that did land on disk and the caller
+    /// (fragmented downloader) resumes from the part file's own size. The
+    /// caller owns retry / size validation.
+    ///
+    /// `on_progress` receives the size of every chunk written.
+    async fn range_stream(
         &self,
         url: &str,
         start: u64,
         end: u64,
+        dest: &Path,
         opts: &RequestOptions,
-    ) -> Result<RangeResponse, RangeError>;
+        on_progress: &(dyn Fn(u64) + Sync),
+    ) -> Result<(), RangeError>;
 
     /// Download a URL to `dest` in a streaming loop, reporting cumulative
     /// bytes written through `on_progress` (an async callback so callers can
@@ -544,13 +592,15 @@ impl Network for RealNetwork {
         download(url, opts).await
     }
 
-    async fn range_get(
+    async fn range_stream(
         &self,
         url: &str,
         start: u64,
         end: u64,
+        dest: &Path,
         opts: &RequestOptions,
-    ) -> Result<RangeResponse, RangeError> {
+        on_progress: &(dyn Fn(u64) + Sync),
+    ) -> Result<(), RangeError> {
         let client = build_client(opts).map_err(RangeError::Transient)?;
         let req = apply_headers(
             client
@@ -565,22 +615,42 @@ impl Network for RealNetwork {
             .map_err(|e| RangeError::Transient(format!("request failed: {e}")))?;
         let status = resp.status().as_u16();
         if status == 206 {
+            // Guard against 206 responses whose payload starts at a different
+            // offset than requested (a broken server that returns `bytes=0-59`
+            // for a `bytes=40-99` request): appending it would corrupt the part
+            // file. A missing `Content-Range` header is tolerated for leniency.
             let content_range_start = resp
                 .headers()
                 .get(CONTENT_RANGE)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|cr| cr.strip_prefix("bytes ").and_then(|r| r.split('-').next()))
                 .and_then(|s| s.parse::<u64>().ok());
-            let bytes = resp
-                .bytes()
-                .await
-                .map(|b| b.to_vec())
-                .map_err(|e| RangeError::Transient(format!("read failed: {e}")))?;
-            Ok(RangeResponse {
-                status,
-                content_range_start,
-                bytes,
-            })
+            if let Some(cr_start) = content_range_start
+                && cr_start != start
+            {
+                return Err(RangeError::Transient(format!(
+                    "Content-Range starts at {cr_start}, expected {start} (range {start}-{end})"
+                )));
+            }
+
+            let mut file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dest)
+                .map_err(|e| RangeError::Transient(e.to_string()))?;
+            let mut stream = resp.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                // A read failure keeps what already landed: the caller resumes
+                // from the part file instead of restarting the range.
+                let chunk =
+                    chunk.map_err(|e| RangeError::Transient(format!("read failed: {e}")))?;
+                file.write_all(&chunk)
+                    .map_err(|e| RangeError::Transient(format!("write failed: {e}")))?;
+                if !chunk.is_empty() {
+                    on_progress(chunk.len() as u64);
+                }
+            }
+            Ok(())
         } else if (400..500).contains(&status) && status != 408 && status != 429 {
             // 4xx (except retryable 408/429) — the server rejected the
             // request, retrying won't help.
@@ -614,7 +684,7 @@ impl Network for RealNetwork {
         let resp = req
             .send()
             .await
-            .map_err(|e| classify_download_error(&e, "download failed", opts.timeout_secs))?;
+            .map_err(|e| classify_download_error(&e, "download failed", opts))?;
         let resp = resp
             .error_for_status()
             .map_err(|e| DownloadError::Other(e.to_string()))?;
@@ -641,8 +711,7 @@ impl Network for RealNetwork {
         while let Some(chunk) = stream.next().await {
             // A stalled transfer trips the same client deadline as a failed
             // handshake, so it is classified with the same helper.
-            let chunk =
-                chunk.map_err(|e| classify_download_error(&e, "read failed", opts.timeout_secs))?;
+            let chunk = chunk.map_err(|e| classify_download_error(&e, "read failed", opts))?;
             file.write_all(&chunk)
                 .map_err(|e| DownloadError::Other(format!("write failed: {e}")))?;
             dlnow += chunk.len() as u64;
@@ -696,13 +765,13 @@ mod tests {
     }
 
     /// A loopback server that accepts the connection but never sends a byte
-    /// must be classified as [`DownloadError::Timeout`]. `reqwest`'s `Display`
+    /// must be classified as [`DownloadError::Stalled`]. `reqwest`'s `Display`
     /// only renders "error sending request for url (...)" and keeps the reason
     /// (`operation timed out`) in its `source()` chain, so without the
     /// classification the caller cannot tell a timeout from a connection
     /// failure — this pins the classification the reported symptom was about.
     #[tokio::test]
-    async fn download_stream_classifies_a_silent_server_as_a_timeout() {
+    async fn download_stream_classifies_a_silent_server_as_stalled() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -715,7 +784,10 @@ mod tests {
         });
 
         let opts = RequestOptions {
-            timeout_secs: 1,
+            stall: Some(Stall {
+                connect_secs: 2,
+                read_secs: 1,
+            }),
             ..Default::default()
         };
         let dest = std::env::temp_dir().join(format!(
@@ -733,11 +805,64 @@ mod tests {
                 &mut on_progress,
             )
             .await
-            .expect_err("the silent server must make the request time out");
+            .expect_err("the silent server must trip the stall guard");
         assert!(
-            matches!(err, DownloadError::Timeout { secs: 1 }),
-            "expected a typed timeout, got {err:?}"
+            matches!(err, DownloadError::Stalled { secs: 1 }),
+            "expected a typed stall, got {err:?}"
         );
+
+        let _ = std::fs::remove_file(&dest);
+        server.join().unwrap();
+    }
+
+    /// A transfer that keeps delivering bytes must not be cut off, no matter
+    /// how long it takes in total: the stall policy replaces the old 120 s
+    /// total deadline, which failed every large file on a slow link. The
+    /// server bytes here arrive every 300 ms for ~3 s while the read timeout
+    /// is 1 s, so only a *stall* can fail this test.
+    #[tokio::test]
+    async fn download_stream_lets_a_slow_but_progressing_transfer_finish() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            for _ in 0..10 {
+                stream.write_all(b"x").unwrap();
+                stream.flush().unwrap();
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        });
+
+        let opts = RequestOptions {
+            stall: Some(Stall {
+                connect_secs: 2,
+                read_secs: 1,
+            }),
+            ..Default::default()
+        };
+        let dest = std::env::temp_dir().join(format!(
+            "hok_download_stream_slow_{}.bin",
+            std::process::id()
+        ));
+        let mut on_progress =
+            |_done: u64| -> Pin<Box<dyn Future<Output = ()> + Send>> { Box::pin(async {}) };
+
+        RealNetwork
+            .download_stream(
+                &format!("http://{addr}/app.bin"),
+                &opts,
+                &dest,
+                &mut on_progress,
+            )
+            .await
+            .expect("a progressing transfer must not be cut off");
+        assert_eq!(std::fs::read(&dest).unwrap().len(), 10);
 
         let _ = std::fs::remove_file(&dest);
         server.join().unwrap();

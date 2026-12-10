@@ -153,7 +153,7 @@ pub fn mark_installed_named(
 use crate::error::{Error, Fallible};
 use crate::internal::git::{Git, ManifestDiffEntry};
 use crate::internal::network::{
-    DownloadError, HeadResult, Network, ProgressCallback, RangeError, RangeResponse, RequestOptions,
+    DownloadError, HeadResult, Network, ProgressCallback, RangeError, RequestOptions,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -256,13 +256,15 @@ impl Network for FakeNetwork {
             .ok_or_else(|| format!("no canned body for {url}"))
     }
 
-    async fn range_get(
+    async fn range_stream(
         &self,
         url: &str,
         start: u64,
         end: u64,
+        dest: &Path,
         _opts: &RequestOptions,
-    ) -> Result<RangeResponse, RangeError> {
+        on_progress: &(dyn Fn(u64) + Sync),
+    ) -> Result<(), RangeError> {
         self.ranges
             .lock()
             .unwrap()
@@ -302,22 +304,26 @@ impl Network for FakeNetwork {
             }
         }
 
-        if self.truncate_first.load(Ordering::SeqCst) && n == 1 {
-            let half = slice.len() / 2;
-            self.responses.lock().unwrap().push(206);
-            return Ok(RangeResponse {
-                status: 206,
-                content_range_start: Some(start),
-                bytes: slice[..half].to_vec(),
-            });
-        }
-
+        // `truncate_first` delivers half the slice, exactly like a body that
+        // dies mid-transfer; the caller sees a short part file and resumes.
+        let written_slice = if self.truncate_first.load(Ordering::SeqCst) && n == 1 {
+            &slice[..slice.len() / 2]
+        } else {
+            slice
+        };
         self.responses.lock().unwrap().push(206);
-        Ok(RangeResponse {
-            status: 206,
-            content_range_start: Some(start),
-            bytes: slice.to_vec(),
-        })
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dest)
+            .map_err(|e| RangeError::Transient(e.to_string()))?;
+        use std::io::Write as _;
+        file.write_all(written_slice)
+            .map_err(|e| RangeError::Transient(e.to_string()))?;
+        if !written_slice.is_empty() {
+            on_progress(written_slice.len() as u64);
+        }
+        Ok(())
     }
 
     async fn download_stream(

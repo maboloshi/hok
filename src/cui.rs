@@ -696,7 +696,13 @@ impl DownloadBar {
         });
 
         // Overall percent (byte-based: it belongs to the download phase).
-        let pct = (done_sum * 100).checked_div(grand).unwrap_or(0);
+        //
+        // Clamped: a fanned-out file reports each chunk's bytes as they land,
+        // and a chunk that exhausts its retries is re-fetched by the serial
+        // fallback, so the running total can briefly exceed the batch's grand
+        // total. Byte counts are a progress estimate, not an accounting ledger
+        // — the bar must never print more than 100%.
+        let pct = (done_sum * 100).checked_div(grand).unwrap_or(0).min(100);
 
         // Package states: percentage while the bytes are still arriving, then
         // the verification result — `git ✓ · node ✗ · ffmpeg 45%`.
@@ -711,7 +717,7 @@ impl DownloadBar {
                     // reaches its byte total, so the byte-based branch below
                     // would freeze it on a stale percentage instead of ✗.
                     Some(VerifyState::Failed) => format!("{} {}", name, style::danger("✗")),
-                    _ if d < t => format!("{} {p}%", name, p = (*d * 100) / (*t).max(1)),
+                    _ if d < t => format!("{} {p}%", name, p = ((*d * 100) / (*t).max(1)).min(100)),
                     Some(VerifyState::Passed) => format!("{} {}", name, style::success("✓")),
                     // Bytes are in; the hash result has not arrived yet.
                     _ => format!("{} {}", name, style::dim(hok_i18n::t!("detail.verifying"))),

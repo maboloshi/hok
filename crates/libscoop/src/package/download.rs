@@ -425,6 +425,9 @@ async fn download_one_package<'a>(
         let request = ScoopRequest::for_url(session, dlinfo.url, HeaderProfile::Download);
         let file_opts = internal::network::RequestOptions {
             cookies: cookie_map.as_ref(),
+            // A file transfer is guarded against stalls, not against its own
+            // duration: a large file on a slow link must be allowed to finish.
+            stall: Some(crate::network::DOWNLOAD_STALL),
             ..request.options(120)
         };
 
@@ -593,11 +596,20 @@ async fn download_one_package<'a>(
                             // ("error sending request for url (...)") hides it
                             // in the `source()` chain.
                             res.map_err(|e| match e {
-                                internal::network::DownloadError::Timeout { secs } => {
-                                    crate::error::Error::DownloadTimedOut {
+                                internal::network::DownloadError::Stalled { secs } => {
+                                    crate::error::Error::DownloadStalled {
                                         url: url_str.clone(),
-                                        timeout_secs: secs,
+                                        stall_secs: secs,
                                     }
+                                }
+                                // `download_stream` is only called with a stall
+                                // policy, so a total-deadline timeout cannot
+                                // arise here; keep its text rather than invent a
+                                // stall budget for it.
+                                internal::network::DownloadError::Timeout { secs } => {
+                                    crate::error::Error::Custom(format!(
+                                        "download timed out after {secs}s"
+                                    ))
                                 }
                                 internal::network::DownloadError::Other(reason) => {
                                     crate::error::Error::Custom(reason)

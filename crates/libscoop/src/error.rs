@@ -137,18 +137,19 @@ pub enum Error {
     #[error("{0}")]
     HashMismatch(HashMismatchContext),
 
-    /// A single-stream download exceeded its request deadline.
+    /// A download stopped delivering data for longer than its stall guard.
     ///
-    /// Distinct from [`Error::Custom`] because the timeout has to be rendered
-    /// with its budget: `reqwest`'s request error says nothing about a timeout,
-    /// so the frontend can only tell the user `timed out after N seconds` from
-    /// this variant (`error.download_timeout`).
-    #[error("download '{url}' timed out after {timeout_secs}s")]
-    DownloadTimedOut {
-        /// The URL whose transfer did not finish in time.
+    /// Distinct from [`Error::Custom`] because the stall budget has to be
+    /// rendered with it: `reqwest`'s request error says nothing about a stall,
+    /// so the frontend can only tell the user "no data for N seconds" from this
+    /// variant (`error.download_stalled`). A download is never failed for
+    /// taking too long as a whole — only for making no progress.
+    #[error("download '{url}' stalled: no data for {stall_secs}s")]
+    DownloadStalled {
+        /// The URL whose transfer stopped delivering data.
         url: String,
-        /// The request deadline that elapsed, in seconds.
-        timeout_secs: u64,
+        /// The read timeout that elapsed, in seconds.
+        stall_secs: u64,
     },
 
     /// Invalid cache file error
@@ -271,7 +272,7 @@ impl Error {
             Error::InfraAlreadySet => "error.infra_already_set",
             Error::CancellationTokenAlreadySet => "error.cancellation_token_already_set",
             Error::HashMismatch(_) => "error.hash_mismatch",
-            Error::DownloadTimedOut { .. } => "error.download_timeout",
+            Error::DownloadStalled { .. } => "error.download_stalled",
             Error::InvalidCacheFile { .. } => "error.invalid_cache_file",
             Error::InvalidAnswer => "error.invalid_answer",
             Error::PackageNotFound(_) => "error.package_not_found",
@@ -413,12 +414,12 @@ mod tests {
         );
         assert_eq!(Error::InvalidAnswer.error_key(), "error.invalid_answer");
         assert_eq!(
-            Error::DownloadTimedOut {
+            Error::DownloadStalled {
                 url: "https://e/x".into(),
-                timeout_secs: 120,
+                stall_secs: 30,
             }
             .error_key(),
-            "error.download_timeout"
+            "error.download_stalled"
         );
         assert_eq!(
             Error::UserAgentAlreadySet.error_key(),
