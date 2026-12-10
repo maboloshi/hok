@@ -31,7 +31,7 @@ use crate::{Event, Session, error::Fallible, internal};
 use super::{HashString, Package};
 
 pub use super::download_apps::{DownloadOptions, download_apps};
-use super::download_fragmented::{FragmentedError, download_fragmented};
+use super::download_fragmented::{FragmentedError, download_fragmented, retry_delay};
 pub(crate) use super::download_verify::download_and_verify;
 pub(crate) use super::download_verify::download_and_verify_streamed;
 
@@ -366,24 +366,9 @@ async fn download_single_stream(
 
     // Resume support: when the total size is known (not estimated) and a
     // partial `.download` already exists, resume from its current size via a
-    // Range request instead of re-downloading.
+    // Range request instead of re-downloading. Re-read on every attempt: a
+    // retried transfer continues from what the failed one already landed.
     let known_total = dlinfo.remote_size > 0 && !dlinfo.estimated;
-    let existing_len = tmp.metadata().map(|m| m.len()).unwrap_or(0);
-    let resume_from = if known_total {
-        existing_len.min(dlinfo.remote_size)
-    } else {
-        0
-    };
-
-    // A `.download` already at the full size needs no network transfer —
-    // promote it straight to the cache.
-    if known_total && existing_len == dlinfo.remote_size {
-        return Ok(FileFinalize::Rename { tmp, path });
-    }
-    // Fresh start: drop any stale partial.
-    if resume_from == 0 {
-        let _ = std::fs::remove_file(&tmp);
-    }
 
     let url_str = dlinfo.url.to_owned();
     let throttle = Arc::new(ProgressThrottle::new());
@@ -426,42 +411,68 @@ async fn download_single_stream(
         })
     };
 
-    let resumable_opts = internal::network::RequestOptions {
-        range_start: resume_from,
-        ..file_opts.clone()
-    };
-    // Race the stream against cooperative Ctrl-C cancellation; on cancel the
-    // partial `.download` file is kept so the next run resumes from here.
-    let cancel = session.cancellation_token();
-    let res = tokio::select! {
-        _ = cancel.cancelled() => Err(crate::error::Error::Custom(
-            "download cancelled".to_owned(),
-        )),
-        res = net.download_stream(&url_str, &resumable_opts, &tmp, &mut on_progress) => {
-            res.map_err(|e| match e {
-                internal::network::DownloadError::Stalled { secs } => {
-                    crate::error::Error::DownloadStalled {
-                        url: url_str.clone(),
-                        stall_secs: secs,
-                    }
-                }
-                // `download_stream` is only called with a stall policy, so a
-                // total-deadline timeout cannot arise here; keep its text
-                // rather than invent a stall budget for it.
-                internal::network::DownloadError::Timeout { secs } => {
-                    crate::error::Error::Custom(format!("download timed out after {secs}s"))
-                }
-                internal::network::DownloadError::Other(reason) => {
-                    crate::error::Error::Custom(reason)
-                }
-            })
+    let mut attempt = 1u32;
+    let mut first_resume = 0u64;
+    loop {
+        let existing_len = tmp.metadata().map(|m| m.len()).unwrap_or(0);
+        let resume_from = if known_total {
+            existing_len.min(dlinfo.remote_size)
+        } else {
+            0
+        };
+
+        // A `.download` already at the full size needs no network transfer —
+        // promote it straight to the cache.
+        if known_total && existing_len == dlinfo.remote_size {
+            pkg_done.fetch_add(dlinfo.remote_size, Ordering::Relaxed);
+            return Ok(FileFinalize::Rename { tmp, path });
         }
-    };
-    res?;
+        // Fresh start: drop any stale partial.
+        if resume_from == 0 {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        if attempt == 1 {
+            first_resume = resume_from;
+        }
+
+        let resumable_opts = internal::network::RequestOptions {
+            range_start: resume_from,
+            ..file_opts.clone()
+        };
+        // Race the stream against cooperative Ctrl-C cancellation; on cancel
+        // the partial `.download` file is kept so the next run resumes from
+        // here.
+        let cancel = session.cancellation_token();
+        let outcome = tokio::select! {
+            _ = cancel.cancelled() => {
+                return Err(crate::error::Error::Custom(
+                    "download cancelled".to_owned(),
+                ));
+            }
+            res = net.download_stream(&url_str, &resumable_opts, &tmp, &mut on_progress) => res,
+        };
+        match outcome {
+            Ok(()) => break,
+            Err(e) => {
+                // A stall or a transport hiccup is worth another attempt: the
+                // retry resumes from the bytes this attempt left on disk. A
+                // 4xx, a local write failure or exhausted attempts are final.
+                if attempt >= SINGLE_STREAM_ATTEMPTS || !e.is_retryable() {
+                    return Err(download_error(&url_str, e));
+                }
+                let delay = retry_delay(attempt);
+                debug!(
+                    "single-stream download failed (attempt {attempt}/{SINGLE_STREAM_ATTEMPTS}): {e}; retrying in {delay:?}"
+                );
+                tokio::time::sleep(delay).await;
+                attempt += 1;
+            }
+        }
+    }
 
     // A resumed download must reach the full size — a short 206 would leave a
     // corrupt part that must not be promoted to cache.
-    if resume_from > 0
+    if first_resume > 0
         && known_total
         && tmp.metadata().map(|m| m.len()).unwrap_or(0) != dlinfo.remote_size
     {
@@ -474,6 +485,32 @@ async fn download_single_stream(
 
     pkg_done.fetch_add(dlinfo.remote_size, Ordering::Relaxed);
     Ok(FileFinalize::Rename { tmp, path })
+}
+
+/// Attempts for one single-stream transfer (1 initial try + 2 retries). A
+/// retry resumes from the bytes the failed attempt left on disk, so it never
+/// re-downloads what already landed.
+const SINGLE_STREAM_ATTEMPTS: u32 = 3;
+
+/// Map a network-layer failure into the error the batch reports.
+///
+/// A stall keeps its structured form so the frontend can print the localized
+/// "no data for N s" line; everything else becomes text.
+fn download_error(url: &str, e: internal::network::DownloadError) -> crate::error::Error {
+    use internal::network::DownloadError;
+    match e {
+        DownloadError::Stalled { secs } => crate::error::Error::DownloadStalled {
+            url: url.to_owned(),
+            stall_secs: secs,
+        },
+        // `download_stream` is only called with a stall policy, so a
+        // total-deadline timeout cannot arise here; keep its text rather than
+        // invent a stall budget for it.
+        DownloadError::Timeout { secs } => {
+            crate::error::Error::Custom(format!("download timed out after {secs}s"))
+        }
+        other => crate::error::Error::Custom(other.to_string()),
+    }
 }
 
 /// Download the files of a single package. Runs on a concurrent task so

@@ -515,8 +515,34 @@ pub enum DownloadError {
         /// The read timeout that elapsed, in seconds.
         secs: u64,
     },
+    /// A transport-level failure before or during the body (connection reset,
+    /// refused, TLS handshake aborted, DNS hiccup) — retrying can help.
+    Transient(String),
+    /// The server answered with an HTTP error status. Retryable only for
+    /// 5xx/408/429; a 4xx is the server saying no.
+    Status {
+        /// The HTTP status code.
+        code: u16,
+        /// The formatted response error.
+        message: String,
+    },
     /// Any other transport/HTTP/read/write failure, already formatted.
     Other(String),
+}
+
+impl DownloadError {
+    /// Is another attempt (resuming from the bytes already on disk) worth it?
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            DownloadError::Timeout { .. }
+            | DownloadError::Stalled { .. }
+            | DownloadError::Transient(_) => true,
+            DownloadError::Status { code, .. } => *code >= 500 || *code == 408 || *code == 429,
+            // A local write/hash failure, or an unknown cause: retrying would
+            // only repeat it.
+            DownloadError::Other(_) => false,
+        }
+    }
 }
 
 impl std::fmt::Display for DownloadError {
@@ -524,7 +550,9 @@ impl std::fmt::Display for DownloadError {
         match self {
             DownloadError::Timeout { secs } => write!(f, "timed out after {secs}s"),
             DownloadError::Stalled { secs } => write!(f, "no data for {secs}s (stalled)"),
-            DownloadError::Other(msg) => write!(f, "{}", msg),
+            DownloadError::Transient(msg)
+            | DownloadError::Status { message: msg, .. }
+            | DownloadError::Other(msg) => write!(f, "{}", msg),
         }
     }
 }
@@ -549,7 +577,7 @@ fn classify_download_error(
             },
         }
     } else {
-        DownloadError::Other(format!("{prefix}: {e}"))
+        DownloadError::Transient(format!("{prefix}: {e}"))
     }
 }
 
@@ -734,9 +762,10 @@ impl Network for RealNetwork {
             .send()
             .await
             .map_err(|e| classify_download_error(&e, "download failed", opts))?;
-        let resp = resp
-            .error_for_status()
-            .map_err(|e| DownloadError::Other(e.to_string()))?;
+        let resp = resp.error_for_status().map_err(|e| DownloadError::Status {
+            code: e.status().map(|s| s.as_u16()).unwrap_or(0),
+            message: e.to_string(),
+        })?;
 
         // Resume only when the server honored the Range request (206). If it
         // ignored it and returned the whole body (200), rewrite from byte 0 —

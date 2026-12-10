@@ -899,6 +899,41 @@ mod tests {
         assert!(leftovers.is_empty(), "leftover parts: {:?}", leftovers);
     }
 
+    /// A single transient failure on the one-stream path (here a 500) is
+    /// retried instead of failing the file: `.download` partials make the
+    /// retry a resume, so a flaky link no longer costs the whole transfer.
+    #[tokio::test]
+    async fn test_download_apps_retries_a_transient_single_stream_failure() {
+        let data = b"retry-me-please".to_vec();
+        // First GET answers 500, the retry is served normally.
+        let mut server = spawn_range_server(data.clone(), 1, 500, false, false, None);
+        let root = crate::test_utils::tmpdir("download_apps_retry");
+        let session = crate::test_utils::test_session(&root);
+        let url = format!("http://{}/app.bin", server.addr);
+        let manifest = write_manifest(&root, "retryapp", "1.0", &url, &sha256_hex(&data));
+
+        let opts = DownloadOptions {
+            force: false,
+            check_hash: true,
+        };
+        download_apps(&session, &[manifest.to_str().unwrap()], &opts)
+            .await
+            .expect("a transient failure must be retried, not surfaced");
+        server.shutdown();
+
+        let files = cache_files(&session);
+        assert_eq!(files.len(), 1, "cache files: {:?}", files);
+        let final_file = finalized_cache_file(&files, "retryapp#")
+            .unwrap_or_else(|| panic!("file was not finalized: {:?}", files));
+        assert_eq!(std::fs::read(final_file).unwrap(), data);
+        let responses = server.responses.lock().unwrap().clone();
+        assert!(
+            responses.contains(&500),
+            "the failing attempt must be visible: {:?}",
+            responses
+        );
+    }
+
     #[tokio::test]
     async fn test_download_apps_hash_mismatch_removes_file() {
         let data = b"download-apps-mismatch".to_vec();
