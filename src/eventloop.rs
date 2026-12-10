@@ -43,6 +43,7 @@ use crate::{cui, format, output};
 use crossterm::{ExecutableCommand, cursor};
 use libscoop::package::sync::Transaction;
 use libscoop::{Event, EventHandler, Session};
+use std::collections::HashMap;
 use std::io::{IsTerminal, Write};
 
 /// RAII guard: hides cursor on construction, restores on drop.
@@ -88,6 +89,12 @@ pub fn run_event_loop(
     tokio::spawn(async move {
         let _guard = CursorGuard::hide();
         let mut dlprogress = cui::DownloadBar::new();
+        // Pipelined mode (`install_during_download`) bookkeeping: which packages
+        // are still downloading, how many bytes each already transferred, and
+        // whether a commit may suspend the download line.
+        let mut dlpending: Vec<(String, u64)> = Vec::new();
+        let mut dl_done: HashMap<String, u64> = HashMap::new();
+        let mut pipeline_bar = false;
         // tokio::select! is the orchestration point between the backend event
         // stream and (in the prompt arms below) the frontend's stdin input.
         loop {
@@ -118,13 +125,24 @@ pub fn run_event_loop(
                     packages,
                     verify_files,
                 } => {
+                    dlpending = packages.clone();
+                    dl_done.clear();
                     dlprogress.begin(&packages, verify_files);
+                    continue;
+                }
+
+                // Pipelined mode: this package is done downloading and about to
+                // be committed, so it leaves the line's pending set.
+                Event::PackageDownloadPackageDone { ref ident } => {
+                    pipeline_bar = true;
+                    dlpending.retain(|(id, _)| id != ident);
                     continue;
                 }
 
                 // Download progress — push per-package cumulative bytes into the
                 // single download line.
                 Event::PackageDownloadProgress(ref ctx) => {
+                    dl_done.insert(ctx.ident.clone(), ctx.pkg_done);
                     dlprogress.update(&ctx.ident, ctx.pkg_done);
                     continue;
                 }
@@ -151,7 +169,24 @@ pub fn run_event_loop(
                 // Download finished: move off the progress line.
                 Event::PackageDownloadDone => {
                     dlprogress.finish();
+                    dlpending.clear();
+                    pipeline_bar = false;
                     continue;
+                }
+
+                // Pipelined mode: a commit owns the terminal while it runs (its
+                // output is written as ordinary lines, including in-place
+                // extraction counters), so the download line steps aside and
+                // comes back for whatever is still in flight afterwards.
+                Event::PackageCommitStart { .. } => {
+                    if dlprogress.is_active() {
+                        dlprogress.finish();
+                    }
+                }
+                Event::PackageCommitDone { .. } | Event::PackageCommitFailed { .. } => {
+                    if pipeline_bar && !dlprogress.is_active() && !dlpending.is_empty() {
+                        dlprogress.resume(&dlpending, &dl_done);
+                    }
                 }
 
                 // Cache hit while the aggregate bar is live: route it through the

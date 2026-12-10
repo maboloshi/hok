@@ -383,6 +383,11 @@ fn list_all_rows(session: &Session) -> Vec<ConfigRow> {
         ConfigCell::text("false"),
     ));
     rows.push(row(
+        "install_during_download",
+        ConfigCell::text(fmt_bool(config.install_during_download())),
+        ConfigCell::text("false"),
+    ));
+    rows.push(row(
         "language",
         ConfigCell::text(config.language()),
         ConfigCell::text("auto"),
@@ -565,6 +570,7 @@ fn description(key: &str) -> String {
         "gh_token" => hok_i18n::t!("cmd.config_desc_gh_token"),
         "ignore_failures" => hok_i18n::t!("cmd.config_desc_ignore_failures"),
         "ignore_running_processes" => hok_i18n::t!("cmd.config_desc_ignore_running_processes"),
+        "install_during_download" => hok_i18n::t!("cmd.config_desc_install_during_download"),
         "language" => hok_i18n::t!("cmd.config_desc_language"),
         "last_update" => hok_i18n::t!("cmd.config_desc_last_update"),
         "no_color" => hok_i18n::t!("cmd.config_desc_no_color"),
@@ -784,6 +790,7 @@ mod tests {
             "gh_token",
             "ignore_failures",
             "ignore_running_processes",
+            "install_during_download",
             "language",
             "last_update",
             "no_color",
@@ -881,6 +888,7 @@ mod tests {
             "gh_token",
             "ignore_failures",
             "ignore_running_processes",
+            "install_during_download",
             "language",
             "last_update",
             "no_color",
@@ -935,6 +943,7 @@ mod tests {
         for (key, actual) in [
             ("aria2-enabled", config.aria2_enabled()),
             ("ignore_failures", config.ignore_failures()),
+            ("install_during_download", config.install_during_download()),
             (
                 "ignore_running_processes",
                 config.ignore_running_processes(),

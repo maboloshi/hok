@@ -33,6 +33,7 @@ use super::{HashString, Package};
 pub use super::download_apps::{DownloadOptions, download_apps};
 use super::download_fragmented::download_fragmented;
 pub(crate) use super::download_verify::download_and_verify;
+pub(crate) use super::download_verify::download_and_verify_streamed;
 
 /// Download size information.
 #[derive(Clone, Copy)]
@@ -221,12 +222,27 @@ struct PkgVerifyState {
     verifiable: usize,
 }
 
-/// One package's contribution to the batch outcome.
-struct PkgOutcome {
+/// One package's result as delivered to the caller of
+/// [`PackageSet::download_streamed`] — the unit the pipelined installer
+/// consumes.
+pub(crate) struct PkgOutcome {
+    /// Position in [`PackageSet::packages`] (install order).
+    pub(crate) index: usize,
+    /// The package identity, `bucket/name`.
+    pub(crate) ident: String,
     /// The ident when the package failed under IgnoreFailures.
-    failed_ident: Option<String>,
+    pub(crate) failed_ident: Option<String>,
     /// `cmd.failed_verify` messages collected inline, to be printed only once
     /// the download bar has closed.
+    pub(crate) verify_errors: Vec<String>,
+    /// Whether the package's files were hashed inline (so the batched tail
+    /// verification must skip it).
+    pub(crate) hashed_inline: bool,
+}
+
+/// One package's contribution from [`download_one_package`].
+struct PkgResult {
+    failed_ident: Option<String>,
     verify_errors: Vec<String>,
 }
 
@@ -351,7 +367,7 @@ async fn download_one_package<'a>(
     chunk_count: u64,
     min_split_size: u64,
     plan: &VerifyPlan,
-) -> PkgOutcome {
+) -> PkgResult {
     let cookie = cache.package.cookie().unwrap_or_default();
     let ident = cache.package.ident();
     let cookie_map: Option<HashMap<String, String>> = if cookie.is_empty() {
@@ -688,7 +704,7 @@ async fn download_one_package<'a>(
         plan.report(session, cache.package, VerifyState::Passed);
     }
 
-    PkgOutcome {
+    PkgResult {
         failed_ident: verify_state.failed,
         verify_errors: verify_state.errors,
     }
@@ -786,7 +802,53 @@ impl<'a> PackageSet<'a> {
     /// wait for the frontend's download bar to close. A package failure never
     /// aborts the batch — every package is attempted and the failures are
     /// returned for the caller to report (upstream's `$failed` map).
+    ///
+    /// This is the batch API: it waits for the whole set before returning. The
+    /// pipelined install pipeline ([`PackageSet::download_streamed`]) consumes
+    /// the same results as they arrive instead.
     pub async fn download(&mut self) -> Fallible<DownloadOutcome> {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        self.download_streamed(&tx, false).await?;
+        drop(tx);
+
+        let mut failed: Vec<String> = vec![];
+        let mut verify_errors: Vec<String> = vec![];
+        let mut verified: Vec<String> = vec![];
+        while let Some(outcome) = rx.recv().await {
+            if let Some(ident) = outcome.failed_ident {
+                failed.push(ident);
+            }
+            if outcome.hashed_inline {
+                verified.push(outcome.ident);
+            }
+            verify_errors.extend(outcome.verify_errors);
+        }
+
+        Ok(DownloadOutcome {
+            failed,
+            verified,
+            verify_errors,
+        })
+    }
+
+    /// Download packages concurrently, delivering each package's outcome as
+    /// soon as that package is finished (completion order, one message per
+    /// package), instead of waiting for the whole set.
+    ///
+    /// The caller consumes the channel while this future is still running (in
+    /// the same task, e.g. `tokio::try_join!` with the installer), which is
+    /// what lets a package be committed while the rest keep downloading. The
+    /// channel is unbounded so a slow consumer can never stall the transfers;
+    /// the number of in-flight transfers is still bounded by `jobs`.
+    ///
+    /// `tail_verify` hashes every fully-cached package here (the batch API
+    /// leaves them to `download_and_verify`'s tail pass), because in a pipeline
+    /// a package must be verified before it can be installed.
+    pub(crate) async fn download_streamed(
+        &mut self,
+        tx: &tokio::sync::mpsc::UnboundedSender<PkgOutcome>,
+        tail_verify: bool,
+    ) -> Fallible<()> {
         if self.caches.get().is_none() {
             self.load_cache();
         }
@@ -831,29 +893,81 @@ impl<'a> PackageSet<'a> {
         // per-package, matching the sequential semantics.
         let jobs = jobs.max(1);
 
+        // One entry per package, in install order (`package_caches` is a
+        // HashMap, so the order must come from `self.packages`).
+        let ordered: Vec<(usize, &PackageCache<'_>)> = self
+            .packages
+            .iter()
+            .enumerate()
+            .filter_map(|(index, pkg)| {
+                let key = pkg.upgradable().unwrap_or(pkg).ident();
+                package_caches.get(&key).map(|cache| (index, cache))
+            })
+            .collect();
+        let is_cached =
+            |cache: &PackageCache<'_>| reuse_cache && cache.valid == CacheMaybeValid::Full;
+
+        // Fully cached packages need no transfer: emit their cache-hit event,
+        // hash them right away (a pipelined install cannot wait for a tail
+        // pass), and hand them to the caller in install order.
+        for &(index, cache) in &ordered {
+            if !is_cached(cache) {
+                continue;
+            }
+            if let Some(tx) = &emitter {
+                // One event per package (not per cached file): the frontend
+                // renders the readable identity, so a multi-file package would
+                // otherwise repeat the same line once per file.
+                let package = cache.package;
+                let _ = tx.try_send(Event::PackageCacheHit {
+                    ident: package.ident(),
+                    name: package.name().to_owned(),
+                    version: package.version().to_owned(),
+                });
+            }
+            let failed_ident = if tail_verify {
+                super::download_verify::verify_downloads(
+                    session,
+                    &[cache.package],
+                    skip_hash_check,
+                )?
+                .into_iter()
+                .next()
+            } else {
+                None
+            };
+            let _ = tx.send(PkgOutcome {
+                index,
+                ident: cache.package.ident(),
+                failed_ident,
+                verify_errors: vec![],
+                hashed_inline: false,
+            });
+        }
+
         // Tell the frontend which packages are about to be downloaded and their
         // total bytes, so it can render one aggregate progress bar (count and
         // grand total) before the per-package progress events start arriving.
         // The same event carries how many of their files will be hashed inline:
         // that denominator drives the line's `校验 n/m` counter.
-        let dispatched: Vec<&PackageCache<'_>> = package_caches
-            .values()
-            .filter(|c| !(reuse_cache && c.valid == CacheMaybeValid::Full))
+        let dispatched: Vec<(usize, &PackageCache<'_>)> = ordered
+            .iter()
+            .filter(|(_, c)| !is_cached(c))
+            .copied()
             .collect();
         let verify_total: u32 = if skip_hash_check {
             0
         } else {
             dispatched
                 .iter()
-                .map(|c| verifiable_files(c.package) as u32)
+                .map(|(_, c)| verifiable_files(c.package) as u32)
                 .sum()
         };
-        let verified: Vec<String> = dispatched.iter().map(|c| c.package.ident()).collect();
 
         if let Some(tx) = &emitter {
             let packages: Vec<(String, u64)> = dispatched
                 .iter()
-                .map(|c| {
+                .map(|(_, c)| {
                     let total: u64 = c
                         .inner
                         .iter()
@@ -888,38 +1002,34 @@ impl<'a> PackageSet<'a> {
         // forever (a silent hang, not an error). `jobs` was normalized to >= 1
         // above; this pins that normalization here, where the cap is used.
         debug_assert!(jobs >= 1, "buffer_unordered capacity must be >= 1");
-        let outcomes: Vec<PkgOutcome> =
-            futures::stream::iter(package_caches.values().filter(|c| {
-                if reuse_cache && c.valid == CacheMaybeValid::Full {
-                    if let Some(tx) = &emitter {
-                        // One event per package (not per cached file): the
-                        // frontend renders the readable identity, so a
-                        // multi-file package would otherwise repeat the same
-                        // line once per file.
-                        let package = c.package;
-                        let _ = tx.try_send(Event::PackageCacheHit {
-                            ident: package.ident(),
-                            name: package.name().to_owned(),
-                            version: package.version().to_owned(),
-                        });
-                    }
-                    false
-                } else {
-                    true
+        let _: Vec<()> = futures::stream::iter(dispatched)
+            .map(|(index, cache)| {
+                let cache: &PackageCache<'_> = cache;
+                let net = net.clone();
+                let cache_root = &cache_root;
+                let plan = &plan;
+                let outcome_tx = tx.clone();
+                async move {
+                    let outcome = download_one_package(
+                        session,
+                        cache,
+                        cache_root,
+                        &net,
+                        reuse_cache,
+                        fragmentation_enabled,
+                        chunk_count,
+                        min_split_size,
+                        plan,
+                    )
+                    .await;
+                    let _ = outcome_tx.send(PkgOutcome {
+                        index,
+                        ident: cache.package.ident(),
+                        failed_ident: outcome.failed_ident,
+                        verify_errors: outcome.verify_errors,
+                        hashed_inline: true,
+                    });
                 }
-            }))
-            .map(|cache| {
-                download_one_package(
-                    session,
-                    cache,
-                    &cache_root,
-                    &net,
-                    reuse_cache,
-                    fragmentation_enabled,
-                    chunk_count,
-                    min_split_size,
-                    &plan,
-                )
             })
             .buffer_unordered(jobs)
             .collect()
@@ -932,25 +1042,7 @@ impl<'a> PackageSet<'a> {
             let _ = tx.try_send(Event::PackageIntegrityCheckDone);
         }
 
-        // Merge the per-package outcomes: everything is already finalized to
-        // its cache name inside its own task, so only the failure idents and
-        // the deferred verification messages are left to collect. A failed
-        // package is reported here and never fails the batch; the caller
-        // (install pipeline / `download` command) decides the exit code.
-        let mut failed: Vec<String> = vec![];
-        let mut verify_errors: Vec<String> = vec![];
-        for outcome in outcomes {
-            if let Some(ident) = outcome.failed_ident {
-                failed.push(ident);
-            }
-            verify_errors.extend(outcome.verify_errors);
-        }
-
-        Ok(DownloadOutcome {
-            failed,
-            verified,
-            verify_errors,
-        })
+        Ok(())
     }
 
     // ─── Calculate download size ──────────────────────────────────────────────

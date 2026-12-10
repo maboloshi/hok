@@ -410,6 +410,7 @@ cmd:
   config_desc_gh_token: "GitHub API token"
   config_desc_ignore_failures: "Exit successfully after a package fails"
   config_desc_ignore_running_processes: "Proceed while the app is running"
+  config_desc_install_during_download: "Install each package as soon as its download finishes"
   config_desc_language: "CLI language"
   config_desc_last_update: "Last bucket update"
   config_desc_no_color: "Disable colored output"
@@ -707,6 +708,9 @@ cli_help:
             Exit successfully when individual packages fail (they stay reported).
       ignore_running_processes: bool, default false
             Proceed even if the app is running (warning instead of abort).
+      install_during_download: bool, default false
+            Install each package as soon as its own download and hash check finish.
+            The rest keep downloading in the background; jobs still bounds concurrency.
       language: auto|en|zh, default auto
             CLI language for messages and help text.
       last_update: string, internal

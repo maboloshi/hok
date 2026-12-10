@@ -399,36 +399,55 @@ pub async fn install(session: &Session, queries: &[&str], options: &[SyncOption]
         let _ = tx.try_send(Event::PackageResolveDone);
     }
 
-    // Idents of packages that failed to download / verify and must be
-    // skipped. Always populated: a failed package never aborts the batch.
     let skip_hash_check = options.contains(&SyncOption::SkipHashCheck);
-    // `set` already has remote_size filled by calculate_download_size above
-    // (used for the confirm prompt) — fragmented download and the progress
-    // bar depend on it, so the same set must be handed to the downloader.
-    let failed = download::download_and_verify(&mut set, skip_hash_check, should_offline).await?;
-
-    // Failures are reported by package name; idents carry the `bucket/` prefix.
-    let mut failed_names: Vec<String> = failed
-        .iter()
-        .map(|ident| {
-            ident
-                .split_once('/')
-                .map(|(_, name)| name)
-                .unwrap_or(ident.as_str())
-                .to_owned()
-        })
-        .collect();
-
-    // Drop packages that failed to download or verify; the rest are committed.
-    // This is what makes one broken download harmless to the whole batch.
-    let packages: Vec<&Package> = packages
-        .into_iter()
-        .filter(|p| !failed.contains(&p.ident()))
-        .collect();
-
     let download_only = options.contains(&SyncOption::DownloadOnly);
-    if !download_only {
-        failed_names.extend(commit_install(session, &packages).await);
+
+    // Pipelined mode (`install_during_download`): commit each package the
+    // moment its own transfer and hash check are done, while the rest keep
+    // downloading. A download-only run has nothing to commit, so it keeps the
+    // batch pipeline.
+    let pipeline = !download_only && session.config().install_during_download();
+
+    let mut failed_names: Vec<String> = Vec::new();
+    if pipeline {
+        // Producer and consumer run as two concurrent futures in this task:
+        // the installer awaits a commit (possibly for minutes) while the
+        // download stream keeps being polled, so the other transfers never
+        // stop.
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel();
+        // `set` already has remote_size filled by calculate_download_size above
+        // (used for the confirm prompt) — fragmented download and the progress
+        // bar depend on it, so the same set must be handed to the downloader.
+        let produce = download::download_and_verify_streamed(
+            &mut set,
+            skip_hash_check,
+            should_offline,
+            out_tx,
+        );
+        let consume = commit_install_streamed(session, &packages, &mut out_rx, &mut failed_names);
+        tokio::try_join!(produce, consume)?;
+    } else {
+        // Idents of packages that failed to download / verify and must be
+        // skipped. Always populated: a failed package never aborts the batch.
+        let failed =
+            download::download_and_verify(&mut set, skip_hash_check, should_offline).await?;
+
+        // Failures are reported by package name; idents carry the `bucket/`
+        // prefix.
+        failed_names.extend(failed.iter().map(|ident| package_name_of(ident)));
+
+        // Drop packages that failed to download or verify; the rest are
+        // committed. This is what makes one broken download harmless to the
+        // whole batch.
+        let committed: Vec<&Package> = packages
+            .iter()
+            .copied()
+            .filter(|p| !failed.contains(&p.ident()))
+            .collect();
+
+        if !download_only {
+            failed_names.extend(commit_install(session, &committed).await);
+        }
     }
 
     if failed_names.is_empty() {
@@ -601,25 +620,96 @@ async fn commit_install(session: &Session, packages: &[&Package]) -> Vec<String>
     let total = packages.len();
     let mut failed = Vec::new();
     for (i, &pkg) in packages.iter().enumerate() {
-        let index = i + 1;
-        if let Err(e) = commit_one_install(session, pkg, index, total).await {
-            if let Some(tx) = session.emitter() {
-                let _ = tx.try_send(Event::PackageCommitFailed {
-                    name: pkg.name().to_owned(),
-                    index,
-                    total,
-                    error: e.to_string(),
-                });
-            }
-            session.output().error(hok_i18n::t!(
-                "cmd.failed_install",
-                name = pkg.name(),
-                error = e
-            ));
-            failed.push(pkg.name().to_owned());
-        }
+        commit_one_reported(session, pkg, i + 1, total, &mut failed).await;
     }
     failed
+}
+
+/// Commit one package, recording a failure instead of propagating it.
+///
+/// `index`/`total` only drive the frontend's "installing n/m" line, so a caller
+/// with a different numbering (the pipelined installer keeps the plan's
+/// positions) can pass its own.
+async fn commit_one_reported(
+    session: &Session,
+    pkg: &Package,
+    index: usize,
+    total: usize,
+    failed: &mut Vec<String>,
+) {
+    if let Err(e) = commit_one_install(session, pkg, index, total).await {
+        if let Some(tx) = session.emitter() {
+            let _ = tx.try_send(Event::PackageCommitFailed {
+                name: pkg.name().to_owned(),
+                index,
+                total,
+                error: e.to_string(),
+            });
+        }
+        session.output().error(hok_i18n::t!(
+            "cmd.failed_install",
+            name = pkg.name(),
+            error = e
+        ));
+        failed.push(pkg.name().to_owned());
+    }
+}
+
+/// `bucket/name` → `name`, for the tail summary of a batch.
+fn package_name_of(ident: &str) -> String {
+    ident
+        .split_once('/')
+        .map(|(_, name)| name)
+        .unwrap_or(ident)
+        .to_owned()
+}
+
+/// Pipelined commit: install each package as soon as its own transfer and hash
+/// check finish, in plan order, while the rest keep downloading.
+///
+/// Runs concurrently with [`download::download_and_verify_streamed`] (same
+/// task, via `tokio::try_join!`), so awaiting a commit never stops the transfer
+/// stream. Out-of-order arrivals are buffered and only the contiguous ready
+/// prefix is committed, which preserves the dependency order the plan
+/// established.
+async fn commit_install_streamed(
+    session: &Session,
+    packages: &[&Package],
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<download::PkgOutcome>,
+    failed: &mut Vec<String>,
+) -> Fallible<()> {
+    let total = packages.len();
+    let mut ready: std::collections::HashMap<usize, bool> = std::collections::HashMap::new();
+    let mut cursor = 0usize;
+
+    while let Some(outcome) = rx.recv().await {
+        // The frontend closes the download line for a moment when a commit
+        // starts and resumes it for whatever is still in flight; this event is
+        // what tells it the package no longer needs the line.
+        if let Some(tx) = session.emitter() {
+            let _ = tx.try_send(Event::PackageDownloadPackageDone {
+                ident: outcome.ident.clone(),
+            });
+        }
+        // Inline verification messages were deferred while the bar was live;
+        // the bar is about to close for this package's commit.
+        for msg in outcome.verify_errors {
+            session.output().error(msg);
+        }
+        if let Some(ident) = &outcome.failed_ident {
+            failed.push(package_name_of(ident));
+        }
+        ready.insert(outcome.index, outcome.failed_ident.is_none());
+
+        while let Some(installable) = ready.remove(&cursor) {
+            if installable {
+                commit_one_reported(session, packages[cursor], cursor + 1, total, failed).await;
+            }
+            cursor += 1;
+        }
+    }
+
+    Ok(())
 }
 
 async fn commit_one_install(
@@ -1667,6 +1757,137 @@ mod tests {
 
         let _ = child.kill();
         let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `install_during_download`: each package is committed as soon as its own
+    /// transfer finishes, while the rest are still downloading.
+    ///
+    /// The pin is the event order: the first `PackageCommitStart` must come
+    /// before `PackageDownloadDone`, which is only emitted once the whole batch
+    /// has finished downloading. The second package is served by a delayed
+    /// server, so its transfer cannot beat the first package's commit by
+    /// accident.
+    #[tokio::test]
+    async fn install_during_download_commits_before_the_batch_download_ends() {
+        use crate::package::download_fragmented::test_server::spawn_range_server_delayed;
+        use std::time::Duration;
+
+        let root = crate::test_utils::tmpdir("install_during_download");
+        let config_path = root.join("hok.json");
+        let root_escaped = root.to_string_lossy().replace('\\', "\\\\");
+        let cache_escaped = root.join("cache").to_string_lossy().replace('\\', "\\\\");
+        std::fs::write(
+            &config_path,
+            format!(
+                r#"{{"root_path": "{}", "cache_path": "{}", "install_during_download": true}}"#,
+                root_escaped, cache_escaped
+            ),
+        )
+        .unwrap();
+        let session = Session::new_with(&config_path).unwrap();
+        assert!(
+            session.config().install_during_download(),
+            "the test must actually run in pipelined mode"
+        );
+
+        // `alpha` answers immediately; `beta` keeps its GET back for long
+        // enough that alpha's commit is certainly still in progress.
+        let mut fast = spawn_range_server_delayed(
+            b"alpha-payload".to_vec(),
+            0,
+            0,
+            false,
+            false,
+            None,
+            Duration::ZERO,
+        );
+        let mut slow = spawn_range_server_delayed(
+            b"beta-payload".to_vec(),
+            0,
+            0,
+            false,
+            false,
+            None,
+            Duration::from_millis(600),
+        );
+        // The plan order hok resolves for this batch is `[beta, alpha]`, so the
+        // delayed transfer must belong to `alpha` — the second package — for the
+        // assertion below to mean "committed while the batch still downloads".
+        for (name, addr) in [("alpha", slow.addr), ("beta", fast.addr)] {
+            crate::test_utils::write_bucket_manifest(
+                &root,
+                "main",
+                name,
+                &format!(r#"{{"version": "1.0.0", "url": "http://{addr}/{name}.bin"}}"#),
+            );
+        }
+
+        let mut rx = session
+            .event_bus()
+            .receiver()
+            .expect("event bus must be free");
+        // Taking the receiver makes the session emit events, including the
+        // transaction prompt — which blocks until a frontend answers it.
+        let replies = session.event_bus().sender();
+        let collector = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            while let Some(event) = rx.recv().await {
+                if matches!(event, Event::PromptTransactionNeedConfirm { .. }) {
+                    let _ = replies
+                        .send(Event::PromptTransactionNeedConfirmResult(true))
+                        .await;
+                }
+                seen.push(event);
+            }
+            seen
+        });
+
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            install(&session, &["alpha", "beta"], &[SyncOption::AssumeYes]),
+        )
+        .await
+        .expect("the pipelined install must finish")
+        .unwrap();
+        drop(session);
+        let seen = collector.await.unwrap();
+        fast.shutdown();
+        slow.shutdown();
+
+        let kind = |e: &Event| match e {
+            Event::PackageDownloadStart => "dl-start".to_owned(),
+            Event::PackageDownloadInfo { .. } => "dl-info".to_owned(),
+            Event::PackageDownloadPackageDone { ident } => format!("pkg-done {ident}"),
+            Event::PackageDownloadDone => "dl-done".to_owned(),
+            Event::PackageCommitStart { name, .. } => format!("commit-start {name}"),
+            Event::PackageCommitDone { name, .. } => format!("commit-done {name}"),
+            Event::PackageCommitFailed { name, .. } => format!("commit-fail {name}"),
+            _ => "other".to_owned(),
+        };
+        let trace: Vec<String> = seen.iter().map(kind).collect();
+        let first_commit = seen
+            .iter()
+            .position(|e| matches!(e, Event::PackageCommitStart { .. }))
+            .expect("a commit must happen");
+        let batch_done = seen
+            .iter()
+            .position(|e| matches!(e, Event::PackageDownloadDone))
+            .expect("the download phase must close");
+        assert!(
+            first_commit < batch_done,
+            "the first package must be committed while the batch is still downloading: {trace:?}"
+        );
+        assert_eq!(
+            seen.iter()
+                .filter(|e| matches!(e, Event::PackageDownloadPackageDone { .. }))
+                .count(),
+            2,
+            "one readiness event per package"
+        );
+        assert!(root.join("apps").join("alpha").join("1.0.0").is_dir());
+        assert!(root.join("apps").join("beta").join("1.0.0").is_dir());
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

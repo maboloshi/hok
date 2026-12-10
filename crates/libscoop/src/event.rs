@@ -224,6 +224,17 @@ pub enum Event {
     /// Package download has finished.
     PackageDownloadDone,
 
+    /// One package's transfer and hash check have finished, so it is now
+    /// installable while the rest of the batch is still downloading.
+    ///
+    /// Emitted only in the pipelined mode (`install_during_download`): the
+    /// frontend uses it to close the download line for a moment while that
+    /// package is committed, and to know which packages are still in flight.
+    PackageDownloadPackageDone {
+        /// The package identity, `bucket/name`.
+        ident: String,
+    },
+
     /// Inline verification advanced for one package.
     ///
     /// Emitted while the download bar is live (each file is hashed as soon as

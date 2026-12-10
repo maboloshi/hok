@@ -410,6 +410,7 @@ cmd:
   config_desc_gh_token: "GitHub API 令牌"
   config_desc_ignore_failures: "单包失败时仍以成功退出"
   config_desc_ignore_running_processes: "应用运行中仍继续"
+  config_desc_install_during_download: "下载完一个包就装一个"
   config_desc_language: "CLI 语言"
   config_desc_last_update: "上次仓库更新时间"
   config_desc_no_color: "禁用彩色输出"
@@ -707,6 +708,9 @@ cli_help:
             单个包失败时不再让整批以失败退出（失败仍会被报告）。
       ignore_running_processes: bool，默认 false
             应用正在运行时仍继续（仅警告，不中止）。
+      install_during_download: bool，默认 false
+            每个包一下载完（含哈希校验）就立刻安装，其余仍在后台下载；
+            并发上限仍由 jobs 控制。
       language: auto|en|zh，默认 auto
             消息与帮助文本使用的 CLI 语言。
       last_update: 字符串，内部

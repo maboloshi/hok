@@ -240,3 +240,54 @@ pub(crate) async fn download_and_verify(
     failed.extend(verify_downloads(session, &ok_pkgs, skip_hash_check)?);
     Ok(failed)
 }
+
+/// Pipelined counterpart of [`download_and_verify`]: emit each package's
+/// outcome as soon as that package is installable (transferred and
+/// hash-checked), so the caller can commit it while the rest still download.
+///
+/// Fully-cached packages are hashed here — the pipeline has no separate tail
+/// pass — which is what `PackageSet::download_streamed`'s `tail_verify` does.
+pub(crate) async fn download_and_verify_streamed(
+    set: &mut PackageSet<'_>,
+    skip_hash_check: bool,
+    offline: bool,
+    tx: tokio::sync::mpsc::UnboundedSender<super::download::PkgOutcome>,
+) -> Fallible<()> {
+    let session = set.session;
+
+    if offline {
+        // Nothing to fetch: verify the cached files package by package and hand
+        // them to the installer in plan order.
+        for (index, pkg) in set.packages.iter().enumerate() {
+            let failed = if skip_hash_check {
+                None
+            } else {
+                verify_downloads(session, &[*pkg], skip_hash_check)?
+                    .into_iter()
+                    .next()
+            };
+            let pkg = pkg.upgradable().unwrap_or(pkg);
+            let _ = tx.send(super::download::PkgOutcome {
+                index,
+                ident: pkg.ident(),
+                failed_ident: failed,
+                verify_errors: vec![],
+                hashed_inline: false,
+            });
+        }
+        return Ok(());
+    }
+
+    if let Some(tx) = session.emitter() {
+        let _ = tx.try_send(Event::PackageDownloadStart);
+    }
+
+    set.set_skip_hash_check(skip_hash_check);
+    set.download_streamed(&tx, true).await?;
+
+    if let Some(tx) = session.emitter() {
+        let _ = tx.try_send(Event::PackageDownloadDone);
+    }
+
+    Ok(())
+}

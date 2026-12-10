@@ -336,9 +336,14 @@ pub struct ConfigInner {
     #[serde(skip_serializing_if = "Option::is_none")]
     autostash_on_conflict: Option<bool>,
 
-    /// Continue multi-package operations despite individual package failures.
+    /// Exit successfully when individual packages fail.
     #[serde(skip_serializing_if = "Option::is_none")]
     ignore_failures: Option<bool>,
+
+    /// Install each package as soon as its own download finishes, instead of
+    /// downloading the whole batch before committing anything.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    install_during_download: Option<bool>,
 
     /// Package that provides the shim template (`shim.exe`), upstream's
     /// `shim` setting. Unset means the body embedded in `hok` is used.
@@ -532,12 +537,22 @@ impl Config {
         self.autostash_on_conflict.unwrap_or(false)
     }
 
-    /// Get the `ignore_failures` config. Defaults to `false` (matching
-    /// upstream Scoop): a package failure aborts the batch unless the
-    /// config or the `-f/--ignore-failure` flag opts in to skipping.
+    /// Get the `ignore_failures` config. Defaults to `false`: a reported
+    /// package failure makes the command exit non-zero unless the config (or
+    /// the `--ignore-failures` flag) turns that exit code back into 0.
     #[inline]
     pub fn ignore_failures(&self) -> bool {
         self.inner.ignore_failures.unwrap_or(false)
+    }
+
+    /// Get the `install_during_download` config. Defaults to `false`: the whole
+    /// batch downloads first and is committed afterwards. With it enabled each
+    /// package is committed as soon as its own transfer and hash check finish,
+    /// so a slow or stalled package cannot hold back the packages already in
+    /// hand.
+    #[inline]
+    pub fn install_during_download(&self) -> bool {
+        self.inner.install_during_download.unwrap_or(false)
     }
 
     /// Get the `ignore_running_processes` config. Defaults to `false`.
@@ -784,6 +799,13 @@ impl Config {
                     Err(_) => return Err(Error::ConfigValueInvalid(value.to_owned())),
                 },
             },
+            "install_during_download" => match is_unset {
+                true => self.inner.install_during_download = None,
+                false => match value.parse::<bool>() {
+                    Ok(v) => self.inner.install_during_download = Some(v),
+                    Err(_) => return Err(Error::ConfigValueInvalid(value.to_owned())),
+                },
+            },
             "ignore_running_processes" => match is_unset {
                 true => self.inner.ignore_running_processes = None,
                 false => match value.parse::<bool>() {
@@ -968,6 +990,7 @@ impl Default for Config {
             // default_global_path: default::global_path(),
             global_path: default::global_path(),
             ignore_failures: Default::default(),
+            install_during_download: Default::default(),
             ignore_running_processes: Default::default(),
             shim: Default::default(),
             shim_auto_refresh: Default::default(),
@@ -1298,6 +1321,7 @@ const SETTINGS: &[&str] = &[
     "confirm",
     "editor",
     "ignore_failures",
+    "install_during_download",
     "jobs",
     "language",
     "no_color",

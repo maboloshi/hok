@@ -179,6 +179,7 @@ store yet).
 | `gh_token` | string | *(empty)* | GitHub API token used for authenticated requests |
 | `ignore_failures` | bool | `false` | Exit successfully when individual packages fail (failures stay reported) |
 | `ignore_running_processes` | bool | `false` | Proceed even if the app is running (warning instead of abort) |
+| `install_during_download` | bool | `false` | Install each package as soon as its own download and hash check finish, while the rest keep downloading |
 | `jobs` | int | `4` | Concurrent package downloads |
 | `language` | `auto`\|`en`\|`zh` | `auto` | CLI language for messages and help text |
 | `last_update` | string | *(empty)* | Timestamp of the last bucket update (written by hok; settable, but normally left alone) |
@@ -231,6 +232,9 @@ Compared to the original hok, this fork adds:
   package fails; the failed ones are reported and the command exits non-zero (upstream's
   `$failed` map). `ignore_failures` turns that exit code back into 0 (applies to
   install/uninstall/update/upgrade/reinstall; `cleanup` is fail-soft unconditionally)
+- **Install while downloading** — `install_during_download` commits each package the moment its
+  own transfer and hash check finish, so a slow or stalled package no longer holds back the
+  packages already in hand (downloads still share the `jobs` concurrency limit)
 - **Fixed upstream bug**: `reset` now correctly runs `post_install` scripts
   (original Scoop bug — Scoop skips post_install on reset)
 - **cleanup** — remove old versions of installed packages

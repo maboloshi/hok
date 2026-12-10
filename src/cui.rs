@@ -646,6 +646,27 @@ impl DownloadBar {
         self.state.set_row("download", text, false);
     }
 
+    /// Restart the row for `packages`, carrying over the bytes already
+    /// transferred (`done`) so a bar that stepped aside for a commit resumes in
+    /// place instead of dropping back to 0%.
+    ///
+    /// The verification counters restart too: the packages that were being
+    /// hashed are the ones just installed, so the `· verifying n/m` segment
+    /// would otherwise keep stale numbers.
+    pub fn resume(&mut self, packages: &[(String, u64)], done: &HashMap<String, u64>) {
+        self.begin(packages, 0);
+        if !self.active {
+            return;
+        }
+        for (ident, _) in &self.pkgs {
+            if let Some(transferred) = done.get(ident) {
+                self.done.insert(ident.clone(), *transferred);
+            }
+        }
+        let text = self.line();
+        self.state.set_row("download", text, false);
+    }
+
     /// Draw a one-off status line *above* the active bar.
     pub fn note(&mut self, msg: impl AsRef<str>) {
         if self.active {
