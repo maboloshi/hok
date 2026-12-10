@@ -31,8 +31,8 @@ pub struct Args {
     #[arg(short = 'd', long, action = ArgAction::SetTrue)]
     download_only: bool,
 
-    /// Ignore failures to ensure a complete transaction (persistent setting:
-    /// 'hok config ignore_failures true')
+    /// Exit successfully despite individual package failures (persistent
+    /// setting: 'hok config ignore_failures true')
     #[arg(long, action = ArgAction::SetTrue)]
     ignore_failures: bool,
 

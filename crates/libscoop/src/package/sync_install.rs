@@ -361,7 +361,6 @@ pub async fn install(session: &Session, queries: &[&str], options: &[SyncOption]
     }
 
     let mut set = download::PackageSet::new(session, &packages, reuse_cache)?;
-    set.set_ignore_failures(ignore_failures);
 
     let offline = options.contains(&SyncOption::Offline);
     let mut should_offline = true;
@@ -401,31 +400,52 @@ pub async fn install(session: &Session, queries: &[&str], options: &[SyncOption]
     }
 
     // Idents of packages that failed to download / verify and must be
-    // skipped. Only populated when IgnoreFailures is enabled.
+    // skipped. Always populated: a failed package never aborts the batch.
     let skip_hash_check = options.contains(&SyncOption::SkipHashCheck);
     // `set` already has remote_size filled by calculate_download_size above
     // (used for the confirm prompt) — fragmented download and the progress
     // bar depend on it, so the same set must be handed to the downloader.
-    let failed =
-        download::download_and_verify(&mut set, skip_hash_check, ignore_failures, should_offline)
-            .await?;
+    let failed = download::download_and_verify(&mut set, skip_hash_check, should_offline).await?;
 
-    // Drop packages that failed to download or verify (IgnoreFailures mode).
-    let packages = if failed.is_empty() {
-        packages
-    } else {
-        packages
-            .into_iter()
-            .filter(|p| !failed.contains(&p.ident()))
-            .collect::<Vec<_>>()
-    };
+    // Failures are reported by package name; idents carry the `bucket/` prefix.
+    let mut failed_names: Vec<String> = failed
+        .iter()
+        .map(|ident| {
+            ident
+                .split_once('/')
+                .map(|(_, name)| name)
+                .unwrap_or(ident.as_str())
+                .to_owned()
+        })
+        .collect();
+
+    // Drop packages that failed to download or verify; the rest are committed.
+    // This is what makes one broken download harmless to the whole batch.
+    let packages: Vec<&Package> = packages
+        .into_iter()
+        .filter(|p| !failed.contains(&p.ident()))
+        .collect();
 
     let download_only = options.contains(&SyncOption::DownloadOnly);
     if !download_only {
-        commit_install(session, &packages, ignore_failures).await?;
+        failed_names.extend(commit_install(session, &packages).await);
     }
 
-    Ok(())
+    if failed_names.is_empty() {
+        return Ok(());
+    }
+    failed_names.sort();
+    failed_names.dedup();
+
+    // `ignore_failures` decides the exit code only: the batch already installed
+    // everything it could. Without it the failures fail the command, like
+    // upstream's `exit [int]($failed_count -gt 0)` (`libexec/scoop-install.ps1:190-192`).
+    if ignore_failures {
+        return Ok(());
+    }
+    Err(Error::BatchFailed {
+        failed: failed_names,
+    })
 }
 
 /// Result of a running-process check.
@@ -573,12 +593,13 @@ pub fn check_not_running(
 
 /// Commit package installation: extract files, run scripts, create symlinks,
 /// shims, and shortcuts.
-async fn commit_install(
-    session: &Session,
-    packages: &[&Package],
-    ignore_failures: bool,
-) -> Fallible<()> {
+///
+/// Returns the names of the packages that failed. A failed package never stops
+/// the rest of the batch — upstream wraps each app in its own `try`/`catch` and
+/// keeps going (`libexec/scoop-install.ps1:178-192`).
+async fn commit_install(session: &Session, packages: &[&Package]) -> Vec<String> {
     let total = packages.len();
+    let mut failed = Vec::new();
     for (i, &pkg) in packages.iter().enumerate() {
         let index = i + 1;
         if let Err(e) = commit_one_install(session, pkg, index, total).await {
@@ -590,15 +611,15 @@ async fn commit_install(
                     error: e.to_string(),
                 });
             }
-            let msg = hok_i18n::t!("cmd.failed_install", name = pkg.name(), error = e);
-            if ignore_failures {
-                session.output().error(msg);
-                continue;
-            }
-            return Err(Error::Custom(msg));
+            session.output().error(hok_i18n::t!(
+                "cmd.failed_install",
+                name = pkg.name(),
+                error = e
+            ));
+            failed.push(pkg.name().to_owned());
         }
     }
-    Ok(())
+    failed
 }
 
 async fn commit_one_install(

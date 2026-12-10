@@ -152,6 +152,18 @@ pub enum Error {
         stall_secs: u64,
     },
 
+    /// One or more packages of a batch failed; the rest were processed.
+    ///
+    /// The batch is not abandoned on the first failure — every package is
+    /// attempted and the failures are reported here at the end, matching
+    /// upstream's `$failed` map (`libexec/scoop-install.ps1:178-192`). The
+    /// `ignore_failures` setting deliberately keeps the exit code at 0.
+    #[error("failed: {}", failed.join(", "))]
+    BatchFailed {
+        /// Names of the packages that failed, sorted and de-duplicated.
+        failed: Vec<String>,
+    },
+
     /// Invalid cache file error
     #[error("error")]
     InvalidCacheFile { path: PathBuf },
@@ -273,6 +285,7 @@ impl Error {
             Error::CancellationTokenAlreadySet => "error.cancellation_token_already_set",
             Error::HashMismatch(_) => "error.hash_mismatch",
             Error::DownloadStalled { .. } => "error.download_stalled",
+            Error::BatchFailed { .. } => "error.batch_failed",
             Error::InvalidCacheFile { .. } => "error.invalid_cache_file",
             Error::InvalidAnswer => "error.invalid_answer",
             Error::PackageNotFound(_) => "error.package_not_found",

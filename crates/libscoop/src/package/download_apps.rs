@@ -108,7 +108,9 @@ pub async fn download_apps(
     let result: Fallible<bool> = async {
         let mut set = PackageSet::new(session, &refs, !opts.force)?;
         set.calculate_download_size().await?;
-        let failed = download_and_verify(&mut set, !opts.check_hash, true, false).await?;
+        // Failures never abort the batch: the idents come back for the exit
+        // code (upstream's `$download_failed`, `libexec/scoop-download.ps1`).
+        let failed = download_and_verify(&mut set, !opts.check_hash, false).await?;
 
         for pkg in &refs {
             if !failed.contains(&pkg.ident()) {
@@ -388,10 +390,12 @@ mod tests {
         assert!(hits[0].0.ends_with("/identityapp"), "{:?}", hits[0]);
     }
 
-    /// The hard-failure path (install's default): a hash mismatch aborts the
-    /// operation and still removes the corrupt file.
+    /// A hash mismatch reports the package instead of aborting the batch, and
+    /// the corrupt cache file is still removed so the next attempt refetches it.
+    /// This is the install pipeline's default now (upstream's `$failed` map);
+    /// `ignore_failures` only decides whether the failure fails the exit code.
     #[tokio::test]
-    async fn test_download_and_verify_hard_failure_aborts() {
+    async fn test_download_and_verify_hash_mismatch_reports_without_aborting() {
         use crate::package::Package;
         use crate::package::download::{PackageSet, download_and_verify};
         use crate::package::manifest::Manifest;
@@ -415,13 +419,18 @@ mod tests {
 
         let mut set = PackageSet::new(&session, &packages, false).unwrap();
         set.calculate_download_size().await.unwrap();
-        let result = download_and_verify(&mut set, false, false, false).await;
+        let failed = download_and_verify(&mut set, false, false)
+            .await
+            .expect("a per-package failure must not abort the batch");
         server.shutdown();
 
-        assert!(result.is_err(), "hard failure must abort: {result:?}");
+        assert!(
+            failed.contains(&pkg.ident()),
+            "the failed package must be reported: {failed:?}"
+        );
         assert!(
             cache_files(&session).is_empty(),
-            "corrupt file removed even on the hard path"
+            "the corrupt cache file must be removed"
         );
     }
 
@@ -874,6 +883,70 @@ mod tests {
         assert!(
             cache_files(&session).is_empty(),
             "corrupt cache file must be removed"
+        );
+    }
+
+    /// A broken package never stops the rest of the batch: the healthy sibling
+    /// is downloaded, verified and left in the cache, and only the broken one
+    /// is reported. This is the install pipeline's new default (upstream keeps
+    /// going per app, `libexec/scoop-install.ps1:178-192`).
+    #[tokio::test]
+    async fn test_download_and_verify_one_bad_package_keeps_the_batch() {
+        use crate::package::Package;
+        use crate::package::download::{PackageSet, download_and_verify};
+        use crate::package::manifest::Manifest;
+        use crate::test_utils::FakeNetwork;
+        use std::sync::Arc;
+
+        let root = crate::test_utils::tmpdir("download_and_verify_batch_keeps_going");
+        let session = crate::test_utils::test_session(&root);
+        let fake = Arc::new(FakeNetwork::new());
+        fake.serve("http://test/good.bin", b"good-bytes".to_vec());
+        fake.serve("http://test/bad.bin", b"bad-bytes".to_vec());
+        session.set_network(fake).unwrap();
+
+        // `good` declares no hash (nothing to verify); `bad` declares a wrong
+        // one, so its cache file is removed and the package is reported.
+        let good = Package::from(
+            "good",
+            "test",
+            Manifest::from_json(
+                "good",
+                r#"{"version": "1.0", "url": "http://test/good.bin"}"#,
+            )
+            .unwrap(),
+        );
+        let bad = Package::from(
+            "bad",
+            "test",
+            Manifest::from_json(
+                "bad",
+                &format!(
+                    r#"{{"version": "1.0", "url": "http://test/bad.bin", "hash": "{}"}}"#,
+                    "0".repeat(64)
+                ),
+            )
+            .unwrap(),
+        );
+        let packages = [&good, &bad];
+
+        let mut set = PackageSet::new(&session, &packages, false).unwrap();
+        set.calculate_download_size().await.unwrap();
+        let failed = download_and_verify(&mut set, false, false)
+            .await
+            .expect("a per-package failure must not abort the batch");
+
+        assert!(
+            failed.contains(&bad.ident()) && !failed.contains(&good.ident()),
+            "only the broken package is reported: {failed:?}"
+        );
+        let cached: Vec<String> = cache_files(&session)
+            .iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect();
+        assert!(
+            cached.iter().any(|n| n.contains("good")),
+            "the healthy sibling must stay cached: {cached:?}"
         );
     }
 

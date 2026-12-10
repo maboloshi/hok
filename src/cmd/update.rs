@@ -20,8 +20,8 @@ pub struct Args {
     #[arg(action = ArgAction::Append)]
     package: Vec<String>,
 
-    /// Ignore failures to ensure a complete transaction (persistent setting:
-    /// 'hok config ignore_failures true')
+    /// Exit successfully despite individual package failures (persistent
+    /// setting: 'hok config ignore_failures true')
     #[arg(long, action = ArgAction::SetTrue)]
     ignore_failures: bool,
 

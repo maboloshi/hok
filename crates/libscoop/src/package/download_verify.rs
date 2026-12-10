@@ -106,8 +106,9 @@ pub(crate) fn verify_error_message(e: &Error) -> String {
 ///
 /// Nightly packages skip verification; a missing or empty hash in the
 /// manifest warns and continues; a mismatch removes the corrupt cache
-/// file so the next attempt re-downloads, and either fails hard or — in
-/// IgnoreFailures mode — records the package ident in the returned set.
+/// file so the next attempt re-downloads, and records the package ident in the
+/// returned set. A mismatch never aborts the batch: the caller reports the
+/// returned idents after installing whatever succeeded.
 ///
 /// Shared by the install pipeline and the standalone `download` command so
 /// the verification semantics cannot drift between them.
@@ -115,7 +116,6 @@ pub(crate) fn verify_downloads(
     session: &Session,
     packages: &[&Package],
     skip_hash_check: bool,
-    ignore_failures: bool,
 ) -> Fallible<HashSet<String>> {
     let mut failed = HashSet::new();
     if skip_hash_check {
@@ -165,16 +165,12 @@ pub(crate) fn verify_downloads(
         })();
 
         if let Err(e) = result {
-            if ignore_failures {
-                failed.insert(pkg.ident());
-                session.output().error(hok_i18n::t!(
-                    "cmd.failed_verify",
-                    name = pkg.name(),
-                    error = verify_error_message(&e)
-                ));
-            } else {
-                return Err(e);
-            }
+            failed.insert(pkg.ident());
+            session.output().error(hok_i18n::t!(
+                "cmd.failed_verify",
+                name = pkg.name(),
+                error = verify_error_message(&e)
+            ));
         }
     }
 
@@ -203,7 +199,6 @@ pub(crate) fn verify_downloads(
 pub(crate) async fn download_and_verify(
     set: &mut PackageSet<'_>,
     skip_hash_check: bool,
-    ignore_failures: bool,
     offline: bool,
 ) -> Fallible<HashSet<String>> {
     let session = set.session;
@@ -217,7 +212,6 @@ pub(crate) async fn download_and_verify(
             let _ = tx.try_send(Event::PackageDownloadStart);
         }
 
-        set.set_ignore_failures(ignore_failures);
         set.set_skip_hash_check(skip_hash_check);
         let outcome = set.download().await?;
 
@@ -243,11 +237,6 @@ pub(crate) async fn download_and_verify(
         .filter(|p| !verified.contains(&p.ident()))
         .collect();
 
-    failed.extend(verify_downloads(
-        session,
-        &ok_pkgs,
-        skip_hash_check,
-        ignore_failures,
-    )?);
+    failed.extend(verify_downloads(session, &ok_pkgs, skip_hash_check)?);
     Ok(failed)
 }

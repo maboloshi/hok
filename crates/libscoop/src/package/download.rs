@@ -50,8 +50,6 @@ pub struct PackageSet<'a> {
     pub packages: &'a [&'a Package],
     caches: OnceCell<HashMap<String, PackageCache<'a>>>,
     reuse_cache: bool,
-    /// Skip packages whose download fails instead of aborting the operation.
-    ignore_failures: bool,
     /// Skip the inline hash check (`-s`/`skip_hash_check`).
     skip_hash_check: bool,
 }
@@ -211,8 +209,8 @@ impl VerifyPlan {
 /// Mutable state of one package's inline verification.
 #[derive(Default)]
 struct PkgVerifyState {
-    /// The ident once any file failed (IgnoreFailures) — the download failure
-    /// path writes the same field, so a package is reported at most once.
+    /// The ident once any file failed — the download failure path writes the
+    /// same field, so a package is reported at most once.
     failed: Option<String>,
     /// `cmd.failed_verify` messages, deferred until the download bar closes
     /// (printing them while it is live would corrupt its row).
@@ -236,7 +234,10 @@ struct PkgOutcome {
 #[derive(Debug, Default)]
 pub struct DownloadOutcome {
     /// Idents (`bucket/name`) whose download or inline verification failed.
-    /// Only populated when IgnoreFailures is enabled.
+    ///
+    /// A failure never aborts the batch: the remaining packages keep
+    /// downloading and the failures are reported at the end (upstream's
+    /// `$failed` map).
     pub failed: Vec<String>,
     /// Idents whose files were verified while downloading — the batched tail
     /// verification must not hash them a second time.
@@ -262,11 +263,11 @@ fn verifiable_files(pkg: &Package) -> usize {
 /// Hash one of a package's cache files and fold the result into the batch and
 /// package counters, emitting [`Event::PackageVerifyProgress`].
 ///
-/// Under IgnoreFailures a mismatch is recorded (message + failed ident) and the
-/// caller keeps going with the package's remaining files, mirroring upstream's
-/// `continue` after a failed hash check; otherwise the mismatch propagates as a
-/// hard error. Nightly packages, empty hashes and a disabled check are handled
-/// by [`super::download_verify::verify_one_file`] / the guards here.
+/// A mismatch is recorded (message + failed ident) and the caller keeps going
+/// with the package's remaining files, mirroring upstream's `continue` after a
+/// failed hash check — a failed package never aborts the batch. Nightly
+/// packages, empty hashes and a disabled check are handled by
+/// [`super::download_verify::verify_one_file`] / the guards here.
 #[allow(clippy::too_many_arguments)]
 fn verify_inline_file(
     session: &Session,
@@ -275,25 +276,24 @@ fn verify_inline_file(
     path: &Path,
     plan: &VerifyPlan,
     state: &mut PkgVerifyState,
-    ignore_failures: bool,
-) -> Fallible<()> {
+) {
     if !plan.enabled {
-        return Ok(());
+        return;
     }
     // Upstream never hashes a nightly package — neither does the tail pass —
     // so no warning either.
     if package.is_nightly() {
-        return Ok(());
+        return;
     }
     let files = package.download_filenames();
     let hashes = package.download_hashes();
     // Align by manifest order: `cache.inner` is a HashMap, so the file's index
     // (for the `(i/n)` label) and hash must come from the manifest lists.
     let Some(idx) = files.iter().position(|f| f == filename) else {
-        return Ok(());
+        return;
     };
     let Some(hash) = hashes.get(idx).copied() else {
-        return Ok(());
+        return;
     };
     let urls = package.download_urls();
     let url = urls.get(idx).copied().unwrap_or_default();
@@ -302,7 +302,7 @@ fn verify_inline_file(
     match super::download_verify::verify_one_file(session, path, hash, package.name(), url, &label)
     {
         Ok(()) => {}
-        Err(e) if ignore_failures => {
+        Err(e) => {
             state.errors.push(hok_i18n::t!(
                 "cmd.failed_verify",
                 name = package.name(),
@@ -310,7 +310,6 @@ fn verify_inline_file(
             ));
             state.failed = Some(package.ident());
         }
-        Err(e) => return Err(e),
     }
 
     state.done += 1;
@@ -323,7 +322,6 @@ fn verify_inline_file(
         VerifyState::Checking
     };
     plan.report(session, package, pkg_state);
-    Ok(())
 }
 
 /// Download the files of a single package. Runs on a concurrent task so
@@ -337,8 +335,10 @@ fn verify_inline_file(
 /// each package writes only its own cache files, so concurrent tasks never
 /// collide.
 ///
-/// Returns the package's failure ident (IgnoreFailures) together with the
-/// verification messages that must wait for the bar to close.
+/// Returns the package's failure ident (when it failed) together with the
+/// verification messages that must wait for the bar to close. A package
+/// failure is reported, never propagated: the batch keeps going (upstream's
+/// `$failed` map, `libexec/scoop-install.ps1:178-192`).
 ///
 #[allow(clippy::too_many_arguments)]
 async fn download_one_package<'a>(
@@ -347,12 +347,11 @@ async fn download_one_package<'a>(
     cache_root: &Path,
     net: &Arc<dyn internal::network::Network + Send + Sync>,
     reuse_cache: bool,
-    ignore_failures: bool,
     fragmentation_enabled: bool,
     chunk_count: u64,
     min_split_size: u64,
     plan: &VerifyPlan,
-) -> Fallible<PkgOutcome> {
+) -> PkgOutcome {
     let cookie = cache.package.cookie().unwrap_or_default();
     let ident = cache.package.ident();
     let cookie_map: Option<HashMap<String, String>> = if cookie.is_empty() {
@@ -367,7 +366,7 @@ async fn download_one_package<'a>(
     };
 
     // A failure on any file marks the whole package as failed so the rest of
-    // the transaction can still be committed (IgnoreFailures).
+    // the batch can still be committed.
     let mut pkg_error: Option<crate::Error> = None;
     // Inline verification bookkeeping: failed ident, deferred error messages
     // and the counters that feed `校验 n/m` on the single download line.
@@ -404,8 +403,7 @@ async fn download_one_package<'a>(
                 &cache_root.join(filename),
                 plan,
                 &mut verify_state,
-                ignore_failures,
-            )?;
+            );
             continue;
         }
 
@@ -652,17 +650,13 @@ async fn download_one_package<'a>(
         // `libexec/scoop-download.ps1:105-135`).
         let error_key = finalize.error_key();
         if let Err(e) = finalize.apply() {
-            if ignore_failures {
-                session
-                    .output()
-                    .error(hok_i18n::t!(error_key, name = ident.clone(), error = e));
-                verify_state.failed = Some(ident.clone());
-                // Tell the line too, or the package would sit at its last
-                // percentage until the row closes.
-                plan.report(session, cache.package, VerifyState::Failed);
-            } else {
-                return Err(e);
-            }
+            session
+                .output()
+                .error(hok_i18n::t!(error_key, name = ident.clone(), error = e));
+            verify_state.failed = Some(ident.clone());
+            // Tell the line too, or the package would sit at its last
+            // percentage until the row closes.
+            plan.report(session, cache.package, VerifyState::Failed);
         } else {
             verify_inline_file(
                 session,
@@ -671,25 +665,20 @@ async fn download_one_package<'a>(
                 &cache_root.join(filename),
                 plan,
                 &mut verify_state,
-                ignore_failures,
-            )?;
+            );
         }
     }
 
     if let Some(err) = pkg_error {
-        if ignore_failures {
-            session.output().error(hok_i18n::t!(
-                "cmd.failed_download",
-                name = ident.clone(),
-                error = err
-            ));
-            verify_state.failed = Some(ident.clone());
-            // Same as a finalization failure: a dead download never reaches its
-            // byte total, so the line has to be told it failed.
-            plan.report(session, cache.package, VerifyState::Failed);
-        } else {
-            return Err(err);
-        }
+        session.output().error(hok_i18n::t!(
+            "cmd.failed_download",
+            name = ident.clone(),
+            error = err
+        ));
+        verify_state.failed = Some(ident.clone());
+        // Same as a finalization failure: a dead download never reaches its
+        // byte total, so the line has to be told it failed.
+        plan.report(session, cache.package, VerifyState::Failed);
     }
 
     // A package with nothing to hash (nightly, or every hash empty) never goes
@@ -699,10 +688,10 @@ async fn download_one_package<'a>(
         plan.report(session, cache.package, VerifyState::Passed);
     }
 
-    Ok(PkgOutcome {
+    PkgOutcome {
         failed_ident: verify_state.failed,
         verify_errors: verify_state.errors,
-    })
+    }
 }
 
 impl<'a> PackageSet<'a> {
@@ -716,21 +705,8 @@ impl<'a> PackageSet<'a> {
             packages,
             caches: OnceCell::new(),
             reuse_cache,
-            ignore_failures: false,
             skip_hash_check: false,
         })
-    }
-
-    /// Ignore per-package download failures and keep going with the rest of
-    /// the transaction.
-    ///
-    /// When enabled, [`download`][1] skips packages whose download fails (and
-    /// reports them in the returned list of failed idents) instead of aborting
-    /// the whole operation, so the remaining packages can still be committed.
-    ///
-    /// [1]: PackageSet::download
-    pub fn set_ignore_failures(&mut self, ignore: bool) {
-        self.ignore_failures = ignore;
     }
 
     /// Skip the inline hash check (`-s/--skip-hash-check`).
@@ -805,12 +781,11 @@ impl<'a> PackageSet<'a> {
     ///
     /// # Returns
     ///
-    /// A [`DownloadOutcome`]: the idents of the packages that failed (only
-    /// populated with [`set_ignore_failures`][1]; without it the first failure
-    /// aborts), the idents already verified inline, and the verification
-    /// messages that must wait for the frontend's download bar to close.
-    ///
-    /// [1]: PackageSet::set_ignore_failures
+    /// A [`DownloadOutcome`]: the idents of the packages that failed, the
+    /// idents already verified inline, and the verification messages that must
+    /// wait for the frontend's download bar to close. A package failure never
+    /// aborts the batch — every package is attempted and the failures are
+    /// returned for the caller to report (upstream's `$failed` map).
     pub async fn download(&mut self) -> Fallible<DownloadOutcome> {
         if self.caches.get().is_none() {
             self.load_cache();
@@ -837,7 +812,6 @@ impl<'a> PackageSet<'a> {
         // borrow). Session is Sync + Send, so all of these share cleanly.
         let session = self.session;
         let reuse_cache = self.reuse_cache;
-        let ignore_failures = self.ignore_failures;
         let skip_hash_check = self.skip_hash_check;
         let net = self.session.network();
         let emitter = self.session.emitter();
@@ -914,7 +888,7 @@ impl<'a> PackageSet<'a> {
         // forever (a silent hang, not an error). `jobs` was normalized to >= 1
         // above; this pins that normalization here, where the cap is used.
         debug_assert!(jobs >= 1, "buffer_unordered capacity must be >= 1");
-        let outcomes: Vec<Fallible<PkgOutcome>> =
+        let outcomes: Vec<PkgOutcome> =
             futures::stream::iter(package_caches.values().filter(|c| {
                 if reuse_cache && c.valid == CacheMaybeValid::Full {
                     if let Some(tx) = &emitter {
@@ -941,7 +915,6 @@ impl<'a> PackageSet<'a> {
                     &cache_root,
                     &net,
                     reuse_cache,
-                    ignore_failures,
                     fragmentation_enabled,
                     chunk_count,
                     min_split_size,
@@ -952,8 +925,7 @@ impl<'a> PackageSet<'a> {
             .collect()
             .await;
 
-        // Every task has finished (even the one that failed), so close the
-        // inline integrity block before the merge can abort on a hard error.
+        // Every task has finished, so close the inline integrity block.
         if verify_total > 0
             && let Some(tx) = &emitter
         {
@@ -962,13 +934,12 @@ impl<'a> PackageSet<'a> {
 
         // Merge the per-package outcomes: everything is already finalized to
         // its cache name inside its own task, so only the failure idents and
-        // the deferred verification messages are left to collect. A hard
-        // (non-ignore) failure aborts here — the packages that finished
-        // earlier keep their finalized cache files.
+        // the deferred verification messages are left to collect. A failed
+        // package is reported here and never fails the batch; the caller
+        // (install pipeline / `download` command) decides the exit code.
         let mut failed: Vec<String> = vec![];
         let mut verify_errors: Vec<String> = vec![];
         for outcome in outcomes {
-            let outcome = outcome?;
             if let Some(ident) = outcome.failed_ident {
                 failed.push(ident);
             }

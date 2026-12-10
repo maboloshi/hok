@@ -408,7 +408,7 @@ cmd:
   config_desc_default_architecture: "Preferred install architecture"
   config_desc_global_path: "Root of global installs"
   config_desc_gh_token: "GitHub API token"
-  config_desc_ignore_failures: "Keep going after a package fails"
+  config_desc_ignore_failures: "Exit successfully after a package fails"
   config_desc_ignore_running_processes: "Proceed while the app is running"
   config_desc_language: "CLI language"
   config_desc_last_update: "Last bucket update"
@@ -531,6 +531,7 @@ error:
   hash_mismatch: "Hash mismatch"
   hash_mismatch_detail: "Hash mismatch for package '%{name}':\n     Url: %{url}\nExpected: %{expected}\n  Actual: %{actual}"
   download_stalled: "download '%{url}' stalled: no data for %{secs}s"
+  batch_failed: "not completed: %{names}"
   invalid_cache_file: "Invalid cache file"
   invalid_answer: "invalid answer"
   package_not_found: "Could not find package named '%{name}'"
@@ -703,7 +704,7 @@ cli_help:
       gh_token: string, default none
             GitHub API token used for authenticated requests.
       ignore_failures: bool, default false
-            Continue multi-package operations despite individual failures.
+            Exit successfully when individual packages fail (they stay reported).
       ignore_running_processes: bool, default false
             Proceed even if the app is running (warning instead of abort).
       language: auto|en|zh, default auto
@@ -844,7 +845,7 @@ cli_help:
       download_only: Download package(s) without performing installation
       global: Install globally (to $SCOOP_GLOBAL)
       no_cache: "Don't use the download cache"
-      ignore_failures: "Ignore failures to ensure a complete transaction (persistent setting: 'hok config ignore_failures true')"
+      ignore_failures: "Exit successfully despite individual package failures (persistent setting: 'hok config ignore_failures true')"
       independent: "Don't install dependencies automatically"
       skip_hash_check: Skip package integrity check
       no_replace: Do not replace package(s)
@@ -874,7 +875,7 @@ cli_help:
     args:
       global: Install globally (to $SCOOP_GLOBAL)
       no_cache: "Don't use the download cache"
-      ignore_failures: "Ignore failures to ensure a complete transaction (persistent setting: 'hok config ignore_failures true')"
+      ignore_failures: "Exit successfully despite individual package failures (persistent setting: 'hok config ignore_failures true')"
       skip_hash_check: Skip package integrity check
       offline: Leverage cache and suppress network access
       package: The package(s) to reinstall
@@ -944,7 +945,7 @@ cli_help:
     args:
       assume_yes: Assume yes to all prompts and run non-interactively
       global: Uninstall a globally installed app (from $SCOOP_GLOBAL)
-      ignore_failures: "Ignore failures to ensure a complete transaction (persistent setting: 'hok config ignore_failures true')"
+      ignore_failures: "Exit successfully despite individual package failures (persistent setting: 'hok config ignore_failures true')"
       skip_hash_check: Skip package integrity check
       package: The package(s) to uninstall
       purge: Remove all persistent data
@@ -955,7 +956,7 @@ cli_help:
       assume_yes: Assume yes to all prompts and run non-interactively
       force: "Force update even when there isn't a newer version"
       no_cache: "Don't use the download cache"
-      ignore_failures: "Ignore failures to ensure a complete transaction (persistent setting: 'hok config ignore_failures true')"
+      ignore_failures: "Exit successfully despite individual package failures (persistent setting: 'hok config ignore_failures true')"
       independent: "Don't install dependencies automatically"
       skip_hash_check: Skip package integrity check
       no_replace: Do not replace package(s)
@@ -973,7 +974,7 @@ cli_help:
       assume_yes: Assume yes to all prompts and run non-interactively
       force: "Force upgrade: reinstall apps that are already at the requested version"
       global: Install globally (to $SCOOP_GLOBAL)
-      ignore_failures: "Ignore failures to ensure a complete transaction (persistent setting: 'hok config ignore_failures true')"
+      ignore_failures: "Exit successfully despite individual package failures (persistent setting: 'hok config ignore_failures true')"
       independent: "Don't install dependencies automatically"
       no_cache: "Don't use the download cache"
       skip_hash_check: Skip package integrity check

@@ -76,25 +76,23 @@ pub enum SyncOption {
     /// [1]: SyncOption::Offline
     NoCache,
 
-    /// Ignore transaction failure.
+    /// Do not fail the command because individual packages failed.
     ///
     /// The sync operation processes packages in the transaction one by one
-    /// according to the dependency order. By default, the transaction will be
-    /// aborted if any failure occurs during the operation.
+    /// according to the dependency order. A failure never stops the batch: the
+    /// remaining packages are still downloaded and committed, and the failed
+    /// ones are reported at the end (upstream's `$failed` map,
+    /// `libexec/scoop-install.ps1:178-192`).
     ///
     /// # Note
     ///
-    /// This option can be used to ignore the failure and continue the operation
-    /// to commit the remaining packages in the transaction.
+    /// By default those reported failures make the command exit non-zero, like
+    /// upstream's `exit [int]($failed_count -gt 0)`. This option keeps the exit
+    /// code at 0 — for a caller that wants to inspect the package state itself.
     ///
-    /// When a failure occurs, the operation will be stopped immediately and
-    /// a rollback will be performed on the exact package causing the failure
-    /// while successfully committed packages will be kept be as they are. The
-    /// rest of the unpocessed packages will be skipped, and the error will be
-    /// returned.
-    ///
-    /// **NO rollback will be performed if this option is enabled**, which means
-    /// there may be broken packages being committed to the system.
+    /// A failed package is left exactly as it was; no rollback is attempted, so
+    /// a partially extracted package can be left behind (the next run redoes
+    /// it).
     IgnoreFailures,
 
     /// Do not install dependencies.

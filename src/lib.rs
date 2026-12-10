@@ -122,6 +122,9 @@ fn translate_error(err: &libscoop::Error) -> String {
         libscoop::Error::DownloadStalled { url, stall_secs } => {
             hok_i18n::t!("error.download_stalled", url = url, secs = stall_secs).to_string()
         }
+        libscoop::Error::BatchFailed { failed } => {
+            hok_i18n::t!("error.batch_failed", names = failed.join(", ")).to_string()
+        }
         // The mismatch's Display is the stable English block (library-facing);
         // the localized block lives with the context, so every user-visible
         // path (here and `cmd.failed_verify`) renders the same translation.

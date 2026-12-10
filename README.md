@@ -177,7 +177,7 @@ store yet).
 | `editor` | string | *(empty)* | Text editor used by `hok config edit` (e.g. `code --wait`); falls back to `$EDITOR`, then the system default handler |
 | `global_path` | path | `$SCOOP_GLOBAL` or `%ProgramData%\scoop` | Root directory for globally installed apps |
 | `gh_token` | string | *(empty)* | GitHub API token used for authenticated requests |
-| `ignore_failures` | bool | `false` | Continue multi-package operations despite individual failures |
+| `ignore_failures` | bool | `false` | Exit successfully when individual packages fail (failures stay reported) |
 | `ignore_running_processes` | bool | `false` | Proceed even if the app is running (warning instead of abort) |
 | `jobs` | int | `4` | Concurrent package downloads |
 | `language` | `auto`\|`en`\|`zh` | `auto` | CLI language for messages and help text |
@@ -227,9 +227,10 @@ Compared to the original hok, this fork adds:
   updated incrementally from each bucket's git diff
 - **Resumable fragmented downloads** — partial parts resume via HTTP Range, no restart
 - **`hok update` improvements** — concurrent bucket pulls, visible manifest-cache refresh
-- **Batch failure isolation** — `ignore_failures` config keeps multi-package operations
-  running even if individual packages fail (applies to install/uninstall/update/upgrade/reinstall;
-  `cleanup` is fail-soft unconditionally)
+- **Batch failure isolation** — multi-package operations always keep going when an individual
+  package fails; the failed ones are reported and the command exits non-zero (upstream's
+  `$failed` map). `ignore_failures` turns that exit code back into 0 (applies to
+  install/uninstall/update/upgrade/reinstall; `cleanup` is fail-soft unconditionally)
 - **Fixed upstream bug**: `reset` now correctly runs `post_install` scripts
   (original Scoop bug — Scoop skips post_install on reset)
 - **cleanup** — remove old versions of installed packages

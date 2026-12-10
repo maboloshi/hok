@@ -408,7 +408,7 @@ cmd:
   config_desc_default_architecture: "安装首选架构"
   config_desc_global_path: "全局安装根目录"
   config_desc_gh_token: "GitHub API 令牌"
-  config_desc_ignore_failures: "单包失败时继续"
+  config_desc_ignore_failures: "单包失败时仍以成功退出"
   config_desc_ignore_running_processes: "应用运行中仍继续"
   config_desc_language: "CLI 语言"
   config_desc_last_update: "上次仓库更新时间"
@@ -531,6 +531,7 @@ error:
   hash_mismatch: "哈希不匹配"
   hash_mismatch_detail: "软件包 '%{name}' 哈希不匹配:\n     网址: %{url}\n    预期: %{expected}\n    实际: %{actual}"
   download_stalled: "下载 '%{url}' 停滞：连续 %{secs} 秒没有收到数据"
+  batch_failed: "未完成: %{names}"
   invalid_cache_file: "无效的缓存文件"
   invalid_answer: "无效的回答"
   package_not_found: "找不到名为 '%{name}' 的软件包"
@@ -703,7 +704,7 @@ cli_help:
       gh_token: 字符串，默认无
             用于认证请求的 GitHub API token。
       ignore_failures: bool，默认 false
-            多包操作中单个包失败时继续处理其余包。
+            单个包失败时不再让整批以失败退出（失败仍会被报告）。
       ignore_running_processes: bool，默认 false
             应用正在运行时仍继续（仅警告，不中止）。
       language: auto|en|zh，默认 auto
@@ -838,7 +839,7 @@ cli_help:
       download_only: 仅下载包而不执行安装
       global: 全局安装（到 $SCOOP_GLOBAL）
       no_cache: "不使用下载缓存"
-      ignore_failures: "忽略错误以确保事务完成（可持久设置：'hok config ignore_failures true'）"
+      ignore_failures: "个别包失败时仍以成功退出（可持久设置：'hok config ignore_failures true'）"
       independent: 不自动安装依赖
       skip_hash_check: 跳过包完整性检查
       no_replace: 不替换包
@@ -868,7 +869,7 @@ cli_help:
     args:
       global: 全局安装（到 $SCOOP_GLOBAL）
       no_cache: "不使用下载缓存"
-      ignore_failures: "忽略错误以确保事务完成（可持久设置：'hok config ignore_failures true'）"
+      ignore_failures: "个别包失败时仍以成功退出（可持久设置：'hok config ignore_failures true'）"
       skip_hash_check: 跳过包完整性检查
       offline: 利用缓存并禁止网络访问
       package: 要重新安装的包
@@ -935,7 +936,7 @@ cli_help:
     args:
       assume_yes: 假设所有提示都是"是"并以非交互方式运行
       global: 卸载全局安装的应用（来自 $SCOOP_GLOBAL）
-      ignore_failures: "忽略错误以确保事务完成（可持久设置：'hok config ignore_failures true'）"
+      ignore_failures: "个别包失败时仍以成功退出（可持久设置：'hok config ignore_failures true'）"
       skip_hash_check: 跳过包完整性检查
       package: 要卸载的包
       purge: 删除所有持久化数据
@@ -946,7 +947,7 @@ cli_help:
       assume_yes: 假设所有提示都是"是"并以非交互方式运行
       force: "即使没有新版本也强制更新"
       no_cache: "不使用下载缓存"
-      ignore_failures: "忽略错误以确保事务完成（可持久设置：'hok config ignore_failures true'）"
+      ignore_failures: "个别包失败时仍以成功退出（可持久设置：'hok config ignore_failures true'）"
       independent: 不自动安装依赖
       skip_hash_check: 跳过包完整性检查
       no_replace: 不替换包
@@ -964,7 +965,7 @@ cli_help:
       assume_yes: 假设所有提示都是"是"并以非交互方式运行
       force: "强制升级：对已达请求版本的包重新安装"
       global: 全局安装（到 $SCOOP_GLOBAL）
-      ignore_failures: "忽略错误以确保事务完成（可持久设置：'hok config ignore_failures true'）"
+      ignore_failures: "个别包失败时仍以成功退出（可持久设置：'hok config ignore_failures true'）"
       independent: 不自动安装依赖
       no_cache: "不使用下载缓存"
       skip_hash_check: 跳过包完整性检查

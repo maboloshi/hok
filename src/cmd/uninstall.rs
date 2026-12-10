@@ -12,8 +12,8 @@ pub struct Args {
     /// The package(s) to uninstall
     #[arg(required = true)]
     package: Vec<String>,
-    /// Ignore failures to ensure a complete transaction (persistent setting:
-    /// 'hok config ignore_failures true')
+    /// Exit successfully despite individual package failures (persistent
+    /// setting: 'hok config ignore_failures true')
     #[arg(long, action = clap::ArgAction::SetTrue)]
     ignore_failures: bool,
     /// Assume yes to all prompts and run non-interactively

@@ -31,8 +31,8 @@ pub struct SyncArgs {
     #[arg(short = 'y', long, action = clap::ArgAction::SetTrue)]
     pub assume_yes: bool,
 
-    /// Ignore failures to ensure a complete transaction (persistent setting:
-    /// 'hok config ignore_failures true')
+    /// Exit successfully despite individual package failures (persistent
+    /// setting: 'hok config ignore_failures true')
     #[arg(long, action = clap::ArgAction::SetTrue)]
     pub ignore_failures: bool,
 
