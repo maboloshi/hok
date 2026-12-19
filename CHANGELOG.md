@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.4.1](https://github.com/maboloshi/hok/compare/v0.4.0...v0.4.1) (2026-12-19)
+
+本轮重做下载与安装管线：传输层只对停滞与瞬时故障做续传重试，支持边下载边安装与批量失败隔离，并收敛下载性能与 shim 体积。
+
+### Features
+
+* **install:** 新增 `install_during_download`（默认关闭），每个包下载校验完成即刻安装（[05b8b74](https://github.com/maboloshi/hok/commit/05b8b74)）
+* **config:** 新增 `max_connections_per_host`，批量下载可按主机限制并发（[8e48e96](https://github.com/maboloshi/hok/commit/8e48e96)）
+
+### Bug Fixes
+
+* **download:** 以连接/读取停滞守卫取代 120s 总期限，分片流式写盘并按分片续传（[15eb7a1](https://github.com/maboloshi/hok/commit/15eb7a1)）
+* **download:** 服务端忽略 `Range` 时退回单流下载，不再整包失败（[00637c8](https://github.com/maboloshi/hok/commit/00637c8)）
+* **download:** 单流传输遇停滞或 5xx/408/429 时最多重试两次，并从已落盘字节续传（[f7f6350](https://github.com/maboloshi/hok/commit/f7f6350)）
+* **install:** 单包失败不再中止整批，成功包照常提交，末尾汇总失败并返回非零（[1b66e9e](https://github.com/maboloshi/hok/commit/1b66e9e)）
+* **install:** 边下载边安装的输出完整可靠：单渲染器、依赖序提交、脚本与解压事件不丢（[000811b](https://github.com/maboloshi/hok/commit/000811b)）
+
+### Performance
+
+* **download:** 复用单一 HTTP client、请求 `Accept-Encoding: identity`，哈希与分片重组移至阻塞线程（[774dadc](https://github.com/maboloshi/hok/commit/774dadc)）
+
+### Build
+
+* **shim:** 只构建一份 shim body，写入 GUI shim 时翻转 PE 子系统，`hok.exe` 体积减少约 18 KB（[c6900d4](https://github.com/maboloshi/hok/commit/c6900d4)）
+
 ## [0.4.0](https://github.com/maboloshi/hok/compare/v0.3.0...v0.4.0) (2026-12-09)
 
 本轮把 shim 对齐到 Scoop develop 的 0.6.1 语义（字段上限、启动诊断、能力声明与管理命令），并继续收敛安装引擎、`env`/PATH 与配置发现上的官方偏差。
