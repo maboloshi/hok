@@ -32,7 +32,7 @@ pub(super) fn emit_step(
     object: Option<String>,
 ) {
     if let Some(tx) = session.emitter() {
-        let _ = tx.try_send(Event::PackageStep {
+        let _ = tx.send(Event::PackageStep {
             name: name.to_owned(),
             kind,
             object,
@@ -336,7 +336,7 @@ pub async fn install(session: &Session, queries: &[&str], options: &[SyncOption]
         // Emit PackageHeld for each held package
         for p in &held {
             if let Some(tx) = session.emitter() {
-                let _ = tx.try_send(Event::PackageHeld {
+                let _ = tx.send(Event::PackageHeld {
                     name: p.name().to_string(),
                     version: p.version().to_string(),
                 });
@@ -367,7 +367,7 @@ pub async fn install(session: &Session, queries: &[&str], options: &[SyncOption]
 
     if !offline {
         if let Some(tx) = session.emitter() {
-            let _ = tx.try_send(Event::PackageDownloadSizingStart);
+            let _ = tx.send(Event::PackageDownloadSizingStart);
         }
 
         let download_size = set.calculate_download_size().await?;
@@ -379,7 +379,7 @@ pub async fn install(session: &Session, queries: &[&str], options: &[SyncOption]
         transaction.set_download_size(download_size);
 
         if let Some(tx) = session.emitter() {
-            let _ = tx.try_send(Event::PackageDownloadSizingDone);
+            let _ = tx.send(Event::PackageDownloadSizingDone);
         }
     }
 
@@ -396,7 +396,7 @@ pub async fn install(session: &Session, queries: &[&str], options: &[SyncOption]
     // own status events take over the status line). sync() still re-sends it on
     // error paths to keep the event loop from hanging.
     if let Some(tx) = session.emitter() {
-        let _ = tx.try_send(Event::PackageResolveDone);
+        let _ = tx.send(Event::PackageResolveDone);
     }
 
     let skip_hash_check = options.contains(&SyncOption::SkipHashCheck);
@@ -639,7 +639,7 @@ async fn commit_one_reported(
 ) {
     if let Err(e) = commit_one_install(session, pkg, index, total).await {
         if let Some(tx) = session.emitter() {
-            let _ = tx.try_send(Event::PackageCommitFailed {
+            let _ = tx.send(Event::PackageCommitFailed {
                 name: pkg.name().to_owned(),
                 index,
                 total,
@@ -664,14 +664,21 @@ fn package_name_of(ident: &str) -> String {
         .to_owned()
 }
 
-/// Pipelined commit: install each package as soon as its own transfer and hash
-/// check finish, in plan order, while the rest keep downloading.
+/// Pipelined commit: install each package the moment it is installable — its
+/// own transfer and hash check are done — while the rest keep downloading.
 ///
 /// Runs concurrently with [`download::download_and_verify_streamed`] (same
 /// task, via `tokio::try_join!`), so awaiting a commit never stops the transfer
-/// stream. Out-of-order arrivals are buffered and only the contiguous ready
-/// prefix is committed, which preserves the dependency order the plan
-/// established.
+/// stream.
+///
+/// Readiness alone is not enough to commit: the plan is in dependency-first
+/// order (`resolve::resolve_dependencies`), and a package must not be installed
+/// before a package it depends on. A fully-cached package would otherwise sit
+/// behind the first (possibly huge) transfer of the batch — exactly the case
+/// `install_during_download` exists to avoid — so the consumer commits any
+/// ready package whose in-batch dependencies are already resolved, taking the
+/// lowest plan position first. Order among independent packages is therefore
+/// completion order, not plan order; `(k/N)` still counts plan positions.
 async fn commit_install_streamed(
     session: &Session,
     packages: &[&Package],
@@ -679,37 +686,131 @@ async fn commit_install_streamed(
     failed: &mut Vec<String>,
 ) -> Fallible<()> {
     let total = packages.len();
-    let mut ready: std::collections::HashMap<usize, bool> = std::collections::HashMap::new();
-    let mut cursor = 0usize;
+    let mut schedule = CommitSchedule::new(packages);
 
     while let Some(outcome) = rx.recv().await {
-        // The frontend closes the download line for a moment when a commit
-        // starts and resumes it for whatever is still in flight; this event is
-        // what tells it the package no longer needs the line.
+        // This package is about to be committed while the rest keep
+        // transferring; a frontend that draws a row can fold it out of the
+        // in-flight set here.
         if let Some(tx) = session.emitter() {
-            let _ = tx.try_send(Event::PackageDownloadPackageDone {
+            let _ = tx.send(Event::PackageDownloadPackageDone {
                 ident: outcome.ident.clone(),
             });
         }
         // Inline verification messages were deferred while the bar was live;
-        // the bar is about to close for this package's commit.
+        // the frontend draws them above the row rather than on it.
         for msg in outcome.verify_errors {
             session.output().error(msg);
         }
         if let Some(ident) = &outcome.failed_ident {
             failed.push(package_name_of(ident));
         }
-        ready.insert(outcome.index, outcome.failed_ident.is_none());
-
-        while let Some(installable) = ready.remove(&cursor) {
-            if installable {
-                commit_one_reported(session, packages[cursor], cursor + 1, total, failed).await;
-            }
-            cursor += 1;
+        for index in schedule.settle(outcome.index, outcome.failed_ident.is_none()) {
+            commit_one_reported(session, packages[index], index + 1, total, failed).await;
         }
     }
 
     Ok(())
+}
+
+/// Which of the batch's packages may be committed now.
+///
+/// The plan is dependency-first, so a package's in-batch dependencies always
+/// sit at lower positions. A settled package becomes committable once every
+/// such dependency is resolved; the lowest committable position goes first,
+/// which keeps independent packages in plan order while never letting an
+/// unresolved dependency be overtaken.
+struct CommitSchedule {
+    /// Settled as installable (its transfer and hash check passed).
+    ready: Vec<bool>,
+    /// Committed, or failed and therefore never committed.
+    resolved: Vec<bool>,
+    /// In-batch dependencies that have not been resolved yet.
+    blocking: Vec<usize>,
+    /// The positions each position blocks.
+    dependents: Vec<Vec<usize>>,
+}
+
+impl CommitSchedule {
+    fn new(packages: &[&Package]) -> CommitSchedule {
+        let total = packages.len();
+        let mut positions: std::collections::HashMap<&str, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (index, pkg) in packages.iter().enumerate() {
+            positions.entry(pkg.name()).or_default().push(index);
+        }
+
+        let mut dependents = vec![Vec::new(); total];
+        let mut blocking = vec![0usize; total];
+        for (index, pkg) in packages.iter().enumerate() {
+            // The dependency list that matters is the version about to be
+            // installed: for an upgrade the package holds the installed
+            // manifest, while `upgradable()` is the new one. A dependency may
+            // be written as `bucket/name`, so match on the name part.
+            for name in pkg.upgradable().unwrap_or(pkg).dependencies() {
+                let name = name.rsplit('/').next().unwrap_or(name.as_str());
+                for &dep in positions.get(name).into_iter().flatten() {
+                    // Dependency-first order guarantees `dep < index`. A
+                    // position the plan put later cannot be honoured by a
+                    // position-based schedule, so it is ignored — the plan
+                    // stays the authority on order.
+                    if dep >= index {
+                        continue;
+                    }
+                    dependents[dep].push(index);
+                    blocking[index] += 1;
+                }
+            }
+        }
+
+        CommitSchedule {
+            ready: vec![false; total],
+            resolved: vec![false; total],
+            blocking,
+            dependents,
+        }
+    }
+
+    /// Record the outcome for `index`; returns the positions to commit now, in
+    /// ascending order.
+    ///
+    /// A failed transfer is resolved immediately and never committed, but it
+    /// must not leave its dependents waiting: the batch path also drops the
+    /// failed package and commits everything else.
+    fn settle(&mut self, index: usize, installable: bool) -> Vec<usize> {
+        if installable {
+            self.ready[index] = true;
+        } else {
+            self.resolve(index);
+        }
+        let mut out = Vec::new();
+        self.drain(&mut out);
+        out
+    }
+
+    /// Mark `index` as finally handled and release the positions it blocks.
+    fn resolve(&mut self, index: usize) {
+        if std::mem::replace(&mut self.resolved[index], true) {
+            return;
+        }
+        for &dependent in &self.dependents[index] {
+            self.blocking[dependent] = self.blocking[dependent].saturating_sub(1);
+        }
+    }
+
+    /// Collect every currently committable position, lowest first, resolving
+    /// each one as it is collected so its dependents join the same pass.
+    fn drain(&mut self, out: &mut Vec<usize>) {
+        loop {
+            let next = (0..self.ready.len())
+                .find(|&i| self.ready[i] && !self.resolved[i] && self.blocking[i] == 0);
+            let Some(index) = next else {
+                return;
+            };
+            out.push(index);
+            self.resolve(index);
+        }
+    }
 }
 
 async fn commit_one_install(
@@ -739,7 +840,7 @@ async fn commit_one_install(
     if let Some(tx) = session.emitter() {
         let old_ver = pkg.installed_version().unwrap_or_default().to_owned();
         let new_ver = pkg.version().to_owned();
-        let _ = tx.try_send(Event::PackageCommitStart {
+        let _ = tx.send(Event::PackageCommitStart {
             name: pkg.name().to_owned(),
             index,
             total,
@@ -976,7 +1077,7 @@ async fn commit_one_install(
     }
 
     if let Some(tx) = session.emitter() {
-        let _ = tx.try_send(Event::PackageCommitDone {
+        let _ = tx.send(Event::PackageCommitDone {
             name: pkg.name().to_owned(),
             index,
             total,
@@ -1005,7 +1106,7 @@ async fn commit_one_install(
             .collect::<Vec<_>>()
             .join("\n");
         if let Some(tx) = session.emitter() {
-            let _ = tx.try_send(Event::PackageNotes(notes_text));
+            let _ = tx.send(Event::PackageNotes(notes_text));
         }
     }
 
@@ -1760,14 +1861,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// `install_during_download`: each package is committed as soon as its own
-    /// transfer finishes, while the rest are still downloading.
+    /// `install_during_download`: a package is committed as soon as it is
+    /// installable, even when an *earlier* plan position is still downloading.
     ///
-    /// The pin is the event order: the first `PackageCommitStart` must come
-    /// before `PackageDownloadDone`, which is only emitted once the whole batch
-    /// has finished downloading. The second package is served by a delayed
-    /// server, so its transfer cannot beat the first package's commit by
-    /// accident.
+    /// The pin is the event order plus the commit index: the first
+    /// `PackageCommitStart` must come before `PackageDownloadDone` (emitted only
+    /// once the whole batch has finished downloading) and must carry plan
+    /// position 2 — the fast `alpha`, while `beta` at position 1 is still
+    /// transferring. A contiguous-prefix consumer would have waited for `beta`,
+    /// so this test fails without the dependency-aware schedule.
     #[tokio::test]
     async fn install_during_download_commits_before_the_batch_download_ends() {
         use crate::package::download_fragmented::test_server::spawn_range_server_delayed;
@@ -1812,9 +1914,10 @@ mod tests {
             Duration::from_millis(600),
         );
         // The plan order hok resolves for this batch is `[beta, alpha]`, so the
-        // delayed transfer must belong to `alpha` — the second package — for the
-        // assertion below to mean "committed while the batch still downloads".
-        for (name, addr) in [("alpha", slow.addr), ("beta", fast.addr)] {
+        // delayed transfer belongs to the *first* position and the fast one to
+        // the second: committing alpha first proves both "while the batch still
+        // downloads" and "an independent later package is not held back".
+        for (name, addr) in [("alpha", fast.addr), ("beta", slow.addr)] {
             crate::test_utils::write_bucket_manifest(
                 &root,
                 "main",
@@ -1878,6 +1981,18 @@ mod tests {
             first_commit < batch_done,
             "the first package must be committed while the batch is still downloading: {trace:?}"
         );
+        let commits: Vec<(String, usize)> = seen
+            .iter()
+            .filter_map(|e| match e {
+                Event::PackageCommitStart { name, index, .. } => Some((name.clone(), *index)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            commits,
+            vec![("alpha".to_owned(), 2), ("beta".to_owned(), 1)],
+            "the ready second package commits first, then the delayed first one: {trace:?}"
+        );
         assert_eq!(
             seen.iter()
                 .filter(|e| matches!(e, Event::PackageDownloadPackageDone { .. }))
@@ -1889,5 +2004,65 @@ mod tests {
         assert!(root.join("apps").join("beta").join("1.0.0").is_dir());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ── pipelined commit schedule ────────────────────────────────────────
+
+    /// A package carrying `deps`, for [`CommitSchedule`]'s plan-order rules.
+    fn pkg_with_deps(name: &str, deps: &[&str]) -> Package {
+        let deps = deps
+            .iter()
+            .map(|d| format!("\"{d}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        Package::from(
+            name,
+            "main",
+            crate::package::Manifest::from_json(
+                name,
+                &format!(r#"{{"version": "1.0.0", "depends": [{deps}]}}"#),
+            )
+            .unwrap(),
+        )
+    }
+
+    /// A cached package must not wait for an unrelated, still-downloading
+    /// package that merely sits earlier in the plan.
+    #[test]
+    fn a_ready_package_commits_ahead_of_an_unready_independent_one() {
+        let a = pkg_with_deps("a", &[]);
+        let b = pkg_with_deps("b", &["a"]);
+        let c = pkg_with_deps("c", &[]);
+        let mut schedule = CommitSchedule::new(&[&a, &b, &c]);
+
+        assert_eq!(
+            schedule.settle(2, true),
+            vec![2],
+            "an independent later position commits immediately"
+        );
+        assert!(
+            schedule.settle(1, true).is_empty(),
+            "a dependent stays put while its dependency is unresolved"
+        );
+        assert_eq!(
+            schedule.settle(0, true),
+            vec![0, 1],
+            "the dependency goes first, its dependent right after"
+        );
+    }
+
+    /// A failed transfer never commits, but must not strand the packages that
+    /// depend on it — the batch commits everything that succeeded.
+    #[test]
+    fn a_failed_dependency_does_not_block_the_rest_of_the_batch() {
+        let a = pkg_with_deps("a", &[]);
+        let b = pkg_with_deps("b", &["a"]);
+        let mut schedule = CommitSchedule::new(&[&a, &b]);
+
+        assert!(
+            schedule.settle(0, false).is_empty(),
+            "the failed package is skipped"
+        );
+        assert_eq!(schedule.settle(1, true), vec![1]);
     }
 }

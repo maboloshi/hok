@@ -235,7 +235,8 @@ Compared to the original hok, this fork adds:
   install/uninstall/update/upgrade/reinstall; `cleanup` is fail-soft unconditionally)
 - **Install while downloading** — `install_during_download` commits each package the moment its
   own transfer and hash check finish, so a slow or stalled package no longer holds back the
-  packages already in hand (downloads still share the `jobs` concurrency limit)
+  packages already in hand; only the plan's dependency order can still make one wait (downloads
+  share the `jobs` concurrency limit)
 - **Fixed upstream bug**: `reset` now correctly runs `post_install` scripts
   (original Scoop bug — Scoop skips post_install on reset)
 - **cleanup** — remove old versions of installed packages

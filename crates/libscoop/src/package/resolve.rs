@@ -275,7 +275,7 @@ pub(crate) async fn select_candidate(
         let question = candidates.iter().map(|p| p.ident()).collect::<Vec<_>>();
 
         if tx
-            .try_send(event::Event::PromptPackageCandidate(question))
+            .send(event::Event::PromptPackageCandidate(question))
             .is_ok()
         {
             while let Some(answer) = session.receive_response().await {

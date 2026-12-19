@@ -132,7 +132,7 @@ fn handle_existing_shim(session: &Session, path: &Path, pkg_name: &str) -> Falli
     }
 
     if let Some(tx) = session.emitter() {
-        let _ = tx.try_send(Event::PackageShimConflict(
+        let _ = tx.send(Event::PackageShimConflict(
             path.to_string_lossy().into_owned(),
         ));
     }
@@ -295,7 +295,7 @@ fn write_exe_shim(
     std::fs::write(&shim_meta, meta_content.as_bytes())?;
 
     if let Some(tx) = session.emitter() {
-        let _ = tx.try_send(Event::PackageShimAddProgress(
+        let _ = tx.send(Event::PackageShimAddProgress(
             shim_exe.file_name().unwrap().to_string_lossy().to_string(),
         ));
     }
@@ -361,7 +361,7 @@ pub fn add(session: &Session, package: &Package) -> Fallible<()> {
         let version_dir = session.current_dir_name(&version);
 
         if let Some(tx) = session.emitter() {
-            let _ = tx.try_send(Event::PackageShimAddStart(pkg_name.to_owned()));
+            let _ = tx.send(Event::PackageShimAddStart(pkg_name.to_owned()));
         }
 
         for def in bins.into_iter().filter(|d| !d.is_empty()) {
@@ -382,7 +382,7 @@ pub fn add(session: &Session, package: &Package) -> Fallible<()> {
         }
 
         if let Some(tx) = session.emitter() {
-            let _ = tx.try_send(Event::PackageShimAddDone);
+            let _ = tx.send(Event::PackageShimAddDone);
         }
     }
 
@@ -1153,7 +1153,7 @@ fn write_shim(
 
                 if let Some(tx) = session.emitter() {
                     let name = full_path.file_name().unwrap().to_string_lossy().to_string();
-                    let _ = tx.try_send(Event::PackageShimAddProgress(name));
+                    let _ = tx.send(Event::PackageShimAddProgress(name));
                 }
             }
             Ok(())
@@ -1293,7 +1293,7 @@ pub fn remove(session: &Session, package: &Package) -> Fallible<()> {
             .collect::<Vec<_>>();
 
         if let Some(tx) = session.emitter() {
-            let _ = tx.try_send(Event::PackageShimRemoveStart);
+            let _ = tx.send(Event::PackageShimRemoveStart);
         }
 
         for shim in bins.into_iter().filter(|d| !d.is_empty()).map(Shim::new) {
@@ -1319,7 +1319,7 @@ pub fn remove(session: &Session, package: &Package) -> Fallible<()> {
         }
 
         if let Some(tx) = session.emitter() {
-            let _ = tx.try_send(Event::PackageShimRemoveDone);
+            let _ = tx.send(Event::PackageShimRemoveDone);
         }
     }
 
@@ -1356,7 +1356,7 @@ fn remove_shim_variant(
         if alt_path.exists() {
             if let Some(tx) = session.emitter() {
                 let shim_name = alt_path.file_name().unwrap().to_string_lossy().to_string();
-                let _ = tx.try_send(Event::PackageShimRemoveProgress(shim_name));
+                let _ = tx.send(Event::PackageShimRemoveProgress(shim_name));
             }
             std::fs::remove_file(&alt_path)?;
             return Ok(true);
@@ -1368,7 +1368,7 @@ fn remove_shim_variant(
     }
     if let Some(tx) = session.emitter() {
         let shim_name = shim_path.file_name().unwrap().to_string_lossy().to_string();
-        let _ = tx.try_send(Event::PackageShimRemoveProgress(shim_name));
+        let _ = tx.send(Event::PackageShimRemoveProgress(shim_name));
     }
     std::fs::remove_file(&shim_path)?;
 
@@ -1401,7 +1401,7 @@ fn remove_shim_variant(
             if exe_path.exists() {
                 if let Some(tx) = session.emitter() {
                     let exe_name = exe_path.file_name().unwrap().to_string_lossy().to_string();
-                    let _ = tx.try_send(Event::PackageShimRemoveProgress(exe_name));
+                    let _ = tx.send(Event::PackageShimRemoveProgress(exe_name));
                 }
                 std::fs::remove_file(&exe_path)?;
             }
@@ -1860,7 +1860,7 @@ mod tests {
         add(session, pkg)
     }
 
-    fn conflict_count(rx: &mut tokio::sync::mpsc::Receiver<Event>) -> usize {
+    fn conflict_count(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Event>) -> usize {
         let mut count = 0;
         while let Ok(e) = rx.try_recv() {
             if matches!(e, Event::PackageShimConflict(_)) {

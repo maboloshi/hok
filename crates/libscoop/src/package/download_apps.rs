@@ -96,7 +96,7 @@ pub async fn download_apps(
         // Nothing resolved — still end the event loop, or the CLI's
         // handle.join() would hang forever waiting for DownloadDone.
         if let Some(tx) = session.emitter() {
-            let _ = tx.try_send(Event::DownloadDone);
+            let _ = tx.send(Event::DownloadDone);
         }
         return Ok(false);
     }
@@ -143,7 +143,7 @@ pub async fn download_apps(
     // Always end the event loop — including error paths (set creation,
     // sizing, verify) — or the CLI's handle.join() hangs forever.
     if let Some(tx) = session.emitter() {
-        let _ = tx.try_send(Event::DownloadDone);
+        let _ = tx.send(Event::DownloadDone);
     }
 
     result
@@ -358,8 +358,11 @@ mod tests {
         std::fs::write(&path, json).unwrap();
         let query = path.to_str().unwrap();
 
-        // The receiver must be taken before the first run: the bounded channel
-        // fills up unattended and `try_send` then drops events silently.
+        // The receiver must be taken before the first run so the recorded
+        // events are observable across both invocations.
+        //
+        // (The outbound bus is unbounded, so this is no longer needed to avoid
+        // drops; keeping it here preserves the test's single-consumer setup.)
         let mut rx = session
             .event_bus()
             .receiver()

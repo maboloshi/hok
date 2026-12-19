@@ -206,7 +206,7 @@ impl VerifyPlan {
         let Some(tx) = session.emitter() else {
             return;
         };
-        let _ = tx.try_send(Event::PackageVerifyProgress(PackageVerifyProgressContext {
+        let _ = tx.send(Event::PackageVerifyProgress(PackageVerifyProgressContext {
             ident: package.ident(),
             state,
             done: self.done.load(Ordering::Relaxed),
@@ -432,9 +432,9 @@ async fn download_single_stream(
                     pkg_total,
                     pkg_done: pkg_done_here.load(Ordering::Relaxed) + dlnow,
                 };
-                // `send().await` gives backpressure: a slow event loop cannot
-                // silently drop progress.
-                let _ = tx.send(Event::PackageDownloadProgress(ctx)).await;
+                // The outbound bus is unbounded, so progress emission never
+                // blocks a transfer and never drops a frame.
+                let _ = tx.send(Event::PackageDownloadProgress(ctx));
             }
         })
     };
@@ -679,7 +679,7 @@ async fn download_one_package<'a>(
                     if throttle_h.should_report(force)
                         && let Some(tx) = &emitter_h
                     {
-                        let _ = tx.try_send(Event::PackageDownloadProgress(
+                        let _ = tx.send(Event::PackageDownloadProgress(
                             PackageDownloadProgressContext {
                                 ident: ident_h.clone(),
                                 url: url_h.clone(),
@@ -1025,7 +1025,7 @@ impl<'a> PackageSet<'a> {
                 // renders the readable identity, so a multi-file package would
                 // otherwise repeat the same line once per file.
                 let package = cache.package;
-                let _ = tx.try_send(Event::PackageCacheHit {
+                let _ = tx.send(Event::PackageCacheHit {
                     ident: package.ident(),
                     name: package.name().to_owned(),
                     version: package.version().to_owned(),
@@ -1082,7 +1082,7 @@ impl<'a> PackageSet<'a> {
                     (c.package.ident(), total)
                 })
                 .collect();
-            let _ = tx.try_send(Event::PackageDownloadInfo {
+            let _ = tx.send(Event::PackageDownloadInfo {
                 packages,
                 verify_files: verify_total,
             });
@@ -1090,7 +1090,7 @@ impl<'a> PackageSet<'a> {
             // event loop folds it into the download line, off a terminal it
             // still prints the status lines it always printed.
             if verify_total > 0 {
-                let _ = tx.try_send(Event::PackageIntegrityCheckStart);
+                let _ = tx.send(Event::PackageIntegrityCheckStart);
             }
         }
 
@@ -1142,7 +1142,7 @@ impl<'a> PackageSet<'a> {
         if verify_total > 0
             && let Some(tx) = &emitter
         {
-            let _ = tx.try_send(Event::PackageIntegrityCheckDone);
+            let _ = tx.send(Event::PackageIntegrityCheckDone);
         }
 
         Ok(())
@@ -1256,10 +1256,10 @@ impl<'a> PackageSet<'a> {
 /// Minimum interval between two download progress events.
 ///
 /// Aligned with rake's `THROTTLE_DURATION` (100 ms): download progress can
-/// otherwise fire far faster than the event loop consumes, and the bounded
-/// `tokio::sync::mpsc` bus drops `try_send` events when it fills, making the
-/// progress bar jump. Throttling to one event per interval bounds the event
-/// rate so the bar updates smoothly and `send().await` backpressure is cheap.
+/// otherwise fire far faster than the event loop can repaint, which wastes
+/// bandwidth on redundant frames and makes the bar jump. Throttling to one
+/// event per interval bounds the event rate so the bar updates smoothly and
+/// the unbounded outbound bus stays small.
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(100);
 
 /// Throttle download-progress events to at most one per [`PROGRESS_THROTTLE`].

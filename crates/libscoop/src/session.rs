@@ -215,7 +215,7 @@ impl Session {
         // Initialize event bus and emit fallback warning
         let _ = session.event_bus();
         if let Some(tx) = session.emitter() {
-            let _ = tx.try_send(Event::ConfigLoadFallback);
+            let _ = tx.send(Event::ConfigLoadFallback);
         }
         session
     }
@@ -551,7 +551,7 @@ impl Session {
     }
 
     /// Get an outbound sender to emit events.
-    pub(crate) fn emitter(&self) -> Option<mpsc::Sender<Event>> {
+    pub(crate) fn emitter(&self) -> Option<mpsc::UnboundedSender<Event>> {
         self.event_bus.get().map(|bus| bus.inner_sender())
     }
 

@@ -26,7 +26,7 @@ use super::manifest::HashString;
 /// same point whether it was hashed inline or in the batched tail pass.
 pub(crate) fn announce_check(session: &Session, progress: &str) {
     if let Some(tx) = session.emitter() {
-        let _ = tx.try_send(Event::PackageIntegrityCheckProgress(progress.to_owned()));
+        let _ = tx.send(Event::PackageIntegrityCheckProgress(progress.to_owned()));
     }
 }
 
@@ -114,7 +114,7 @@ pub(crate) async fn verify_downloads(
     }
 
     if let Some(tx) = session.emitter() {
-        let _ = tx.try_send(Event::PackageIntegrityCheckStart);
+        let _ = tx.send(Event::PackageIntegrityCheckStart);
     }
 
     // Copy the path out so the config guard is not held across the awaits
@@ -177,7 +177,7 @@ pub(crate) async fn verify_downloads(
     }
 
     if let Some(tx) = session.emitter() {
-        let _ = tx.try_send(Event::PackageIntegrityCheckDone);
+        let _ = tx.send(Event::PackageIntegrityCheckDone);
     }
 
     Ok(failed)
@@ -211,14 +211,14 @@ pub(crate) async fn download_and_verify(
 
     if !offline {
         if let Some(tx) = session.emitter() {
-            let _ = tx.try_send(Event::PackageDownloadStart);
+            let _ = tx.send(Event::PackageDownloadStart);
         }
 
         set.set_skip_hash_check(skip_hash_check);
         let outcome = set.download().await?;
 
         if let Some(tx) = session.emitter() {
-            let _ = tx.try_send(Event::PackageDownloadDone);
+            let _ = tx.send(Event::PackageDownloadDone);
         }
 
         failed = outcome.failed.into_iter().collect();
@@ -282,14 +282,14 @@ pub(crate) async fn download_and_verify_streamed(
     }
 
     if let Some(tx) = session.emitter() {
-        let _ = tx.try_send(Event::PackageDownloadStart);
+        let _ = tx.send(Event::PackageDownloadStart);
     }
 
     set.set_skip_hash_check(skip_hash_check);
     set.download_streamed(&tx, true).await?;
 
     if let Some(tx) = session.emitter() {
-        let _ = tx.try_send(Event::PackageDownloadDone);
+        let _ = tx.send(Event::PackageDownloadDone);
     }
 
     Ok(())

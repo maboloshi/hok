@@ -53,12 +53,12 @@ pub struct EventBus {
     // Mutex so the outbound channel can be recreated when a new event loop
     // takes the receiver (reinstall runs two sync transactions back-to-back
     // in one session; the tokio::sync::mpsc receiver is single-consumer).
-    inner_tx: std::sync::Mutex<mpsc::Sender<Event>>,
+    inner_tx: std::sync::Mutex<mpsc::UnboundedSender<Event>>,
     // The outbound receiver is a single-consumer tokio::sync::mpsc
     // receiver (a single-consumer channel), so it is stored in a
     // Mutex<Option<_>> and handed out exactly once — to the event loop task
     // (or a test that drains it) — via EventBus::receiver().
-    outer_rx: std::sync::Mutex<Option<mpsc::Receiver<Event>>>,
+    outer_rx: std::sync::Mutex<Option<mpsc::UnboundedReceiver<Event>>>,
 
     // Inbound channel, used to receive events from outside
     outer_tx: mpsc::Sender<Event>,
@@ -71,7 +71,7 @@ pub struct EventBus {
 impl EventBus {
     /// Create a new event bus.
     pub fn new() -> EventBus {
-        let (inner_tx, outer_rx) = mpsc::channel(EVENT_BUS_CAPACITY);
+        let (inner_tx, outer_rx) = mpsc::unbounded_channel();
         let (outer_tx, inner_rx) = mpsc::channel(EVENT_BUS_CAPACITY);
         Self {
             inner_tx: std::sync::Mutex::new(inner_tx),
@@ -98,7 +98,7 @@ impl EventBus {
     /// event loop on the same session (e.g. reinstall runs a remove then an
     /// install transaction back-to-back), call [`Self::reset_outbound`]
     /// between the two phases so a fresh outbound channel is created.
-    pub fn receiver(&self) -> Option<mpsc::Receiver<Event>> {
+    pub fn receiver(&self) -> Option<mpsc::UnboundedReceiver<Event>> {
         self.outer_rx.lock().unwrap().take()
     }
 
@@ -119,13 +119,13 @@ impl EventBus {
             // Not taken yet (or already reset): nothing to recreate.
             return;
         }
-        let (inner_tx, outer_rx) = mpsc::channel(EVENT_BUS_CAPACITY);
+        let (inner_tx, outer_rx) = mpsc::unbounded_channel();
         *self.inner_tx.lock().unwrap() = inner_tx;
         *guard = Some(outer_rx);
     }
 
     /// Get the outbound sender of the event bus.
-    pub(crate) fn inner_sender(&self) -> mpsc::Sender<Event> {
+    pub(crate) fn inner_sender(&self) -> mpsc::UnboundedSender<Event> {
         self.inner_tx.lock().unwrap().clone()
     }
 
@@ -227,9 +227,12 @@ pub enum Event {
     /// One package's transfer and hash check have finished, so it is now
     /// installable while the rest of the batch is still downloading.
     ///
-    /// Emitted only in the pipelined mode (`install_during_download`): the
-    /// frontend uses it to close the download line for a moment while that
-    /// package is committed, and to know which packages are still in flight.
+    /// Emitted once per package, only in the pipelined mode
+    /// (`install_during_download`). It is the point where a `PackageCommitStart`
+    /// for that package may follow while the rest of the batch is still
+    /// transferring; a frontend that draws a download row can use it to know
+    /// which packages are still in flight (hok keeps the row live instead of
+    /// tearing it down for the commit).
     PackageDownloadPackageDone {
         /// The package identity, `bucket/name`.
         ident: String,
@@ -539,4 +542,27 @@ pub enum PackageStepKind {
     RemoveDir,
     /// Purging persisted data.
     PersistPurge,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The outbound side is unbounded: a fast producer (a burst of script
+    /// lines, extraction progress, lifecycle events) must never lose events
+    /// just because the frontend has not drained the channel yet.
+    #[tokio::test]
+    async fn outbound_bus_never_drops_events() {
+        let bus = EventBus::new();
+        let mut rx = bus.receiver().expect("fresh receiver");
+        let tx = bus.inner_sender();
+        let count = crate::constant::EVENT_BUS_CAPACITY * 5;
+        for _ in 0..count {
+            tx.send(Event::PackageSyncDone).unwrap();
+        }
+        for _ in 0..count {
+            assert!(matches!(rx.recv().await, Some(Event::PackageSyncDone)));
+        }
+        assert!(rx.try_recv().is_err(), "exactly the sent events remain");
+    }
 }

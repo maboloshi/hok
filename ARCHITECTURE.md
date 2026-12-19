@@ -86,6 +86,15 @@ Accepted exceptions (checked, do not widen):
 5. **Event loop** — a tokio task (`eventloop::run_event_loop()`) selects over backend events and stdin,
    rendering progress/UIs or delegating to `EventHandler`.
 6. **Handler output** — `ScoopHandler` (or a custom handler) formats events into the `output` module.
+   One renderer owns the terminal: the event loop installs its live block (the download row, plus the
+   commit's extracting counter when installs are pipelined) via `output::set_live_screen()`, and every
+   permanent line — handler output and the synchronous `Output` sink alike — is drawn *above* that
+   block instead of colliding with it. Off a terminal nothing is drawn and each line keeps its own
+   stream, so a redirected run is byte-identical to the plain transcript.
+   Manifest-script output is the one stream held back: while the block is live only its newest line
+   rides the commit's counter row, and the buffered transcript is flushed above the block in a single
+   frame at the package boundary — otherwise a chatty `post_install` would erase and repaint the
+   download row once per line.
 
 Event pairs follow `Start / Progress* / Done` (prompts use `PromptXxx` + `PromptXxxResult`); the frontend
 relies on the `Done` event to retire that operation's UI.

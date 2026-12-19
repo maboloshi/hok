@@ -18,7 +18,11 @@ use std::collections::HashSet;
 use std::iter::FromIterator;
 use std::sync::LazyLock;
 
-/// Default capacity of the event bus.
+/// Capacity of the inbound (frontend → backend) event channel.
+///
+/// The outbound (backend → frontend) channel is unbounded so lifecycle and
+/// manifest-script events are never dropped; only small prompt responses use
+/// this bounded side.
 pub static EVENT_BUS_CAPACITY: usize = 20;
 
 /// User-Agent sent by every hok HTTP request.

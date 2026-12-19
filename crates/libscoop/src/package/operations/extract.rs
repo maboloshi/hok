@@ -76,14 +76,14 @@ pub async fn extract_archives(
             let src = cache_path.join(filename);
             if src.exists() {
                 if let Some(tx) = session.emitter() {
-                    let _ = tx.try_send(Event::PackageExtractStart(format!(
+                    let _ = tx.send(Event::PackageExtractStart(format!(
                         "{}/{}",
                         pkg.name(),
                         filename
                     )));
                 }
                 let emit = session.emitter();
-                session
+                let result = session
                     .archive()
                     .extract(
                         &src,
@@ -93,10 +93,11 @@ pub async fn extract_archives(
                         pkg.manifest().innosetup(),
                         &emit,
                     )
-                    .await?;
-                if let Some(tx) = session.emitter() {
-                    let _ = tx.try_send(Event::PackageExtractDone);
+                    .await;
+                if let Some(tx) = &emit {
+                    let _ = tx.send(Event::PackageExtractDone);
                 }
+                result?;
             }
         }
     }
@@ -226,6 +227,17 @@ pub async fn extract_markers(session: &Session, working_dir: &Path) {
 
         let extract_dirs = extract_dir.map(|d| [d]);
         let emit = session.emitter();
+        // The marker route is the actual extraction for most manifests
+        // (`Expand-*Archive` in pre_install / installer.script): bracket it
+        // with the same start/done events as a direct archive download so the
+        // extraction counter gets its label and is closed when the stage ends.
+        let label = source
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| source.display().to_string());
+        if let Some(tx) = &emit {
+            let _ = tx.send(Event::PackageExtractStart(label));
+        }
         let result = if cli.is_empty() {
             session
                 .archive()
@@ -250,6 +262,9 @@ pub async fn extract_markers(session: &Session, working_dir: &Path) {
                 )
                 .await
         };
+        if let Some(tx) = &emit {
+            let _ = tx.send(Event::PackageExtractDone);
+        }
         match result {
             Ok(()) => {
                 if removal && let Err(e) = std::fs::remove_file(source) {
@@ -737,6 +752,44 @@ mod tests {
 
         extract_markers(&session, &working_dir).await;
         assert!(dest.join("app/hello.txt").exists());
+    }
+
+    /// Marker extraction brackets its work with the same start/done events as
+    /// a direct archive download, so the frontend can label and close its
+    /// extraction row (most manifests extract through `Expand-*Archive`).
+    #[tokio::test]
+    async fn test_extract_markers_emits_start_and_done() {
+        let root = tmpdir("markers_events");
+        let session = test_session(&root);
+        let archive = root.join("pkg.zip");
+        create_zip(&archive);
+        let dest = root.join("dest");
+        let working_dir = root.join("work");
+        std::fs::create_dir_all(&working_dir).unwrap();
+        write_markers(
+            &working_dir,
+            &[&format!("zip|{}|{}", archive.display(), dest.display())],
+        );
+        let mut rx = session.event_bus().receiver().expect("event bus receiver");
+
+        extract_markers(&session, &working_dir).await;
+
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        assert!(
+            matches!(events.first(), Some(Event::PackageExtractStart(label)) if label == "pkg.zip"),
+            "start event with the source file label: {:?}",
+            events
+                .iter()
+                .map(|e| matches!(e, Event::PackageExtractStart(_)))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            matches!(events.last(), Some(Event::PackageExtractDone)),
+            "done event closes the extraction"
+        );
     }
 
     /// X6: a renamed download (`#/dl.7z_`, e.g. dotnet-generic-unpacker's

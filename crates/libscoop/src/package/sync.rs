@@ -381,7 +381,7 @@ async fn confirm_transaction(
     };
 
     if tx
-        .try_send(Event::PromptTransactionNeedConfirm {
+        .send(Event::PromptTransactionNeedConfirm {
             transaction: transaction.clone(),
             gate,
         })
@@ -426,7 +426,7 @@ pub async fn sync(session: &Session, queries: Vec<&str>, options: Vec<SyncOption
         .collect::<Vec<_>>();
 
     if let Some(tx) = session.emitter() {
-        let _ = tx.try_send(Event::PackageResolveStart);
+        let _ = tx.send(Event::PackageResolveStart);
     }
 
     let is_op_remove = options.contains(&SyncOption::Remove);
@@ -440,8 +440,8 @@ pub async fn sync(session: &Session, queries: Vec<&str>, options: Vec<SyncOption
     // a declined confirmation) — so the event loop breaks and the CLI's
     // handle.join() cannot hang.
     if let Some(tx) = session.emitter() {
-        let _ = tx.try_send(Event::PackageResolveDone);
-        let _ = tx.try_send(Event::PackageSyncDone);
+        let _ = tx.send(Event::PackageResolveDone);
+        let _ = tx.send(Event::PackageSyncDone);
     }
 
     result?;
@@ -457,7 +457,7 @@ mod tests {
     fn setup_confirm_test() -> (
         Session,
         tokio::sync::mpsc::Sender<Event>,
-        tokio::sync::mpsc::Receiver<Event>,
+        tokio::sync::mpsc::UnboundedReceiver<Event>,
     ) {
         let session = Session::new();
         let bus = session.event_bus();

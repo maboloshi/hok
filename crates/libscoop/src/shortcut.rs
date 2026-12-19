@@ -133,7 +133,7 @@ pub fn add(session: &Session, package: &Package) -> Fallible<()> {
         let original_dir = session.versioned_dir(package.name(), &version);
 
         if let Some(tx) = session.emitter() {
-            let _ = tx.try_send(Event::PackageShortcutAddStart);
+            let _ = tx.send(Event::PackageShortcutAddStart);
         }
 
         for shortcut in shortcuts {
@@ -196,7 +196,7 @@ pub fn add(session: &Session, package: &Package) -> Fallible<()> {
                     .as_deref()
                     .is_some_and(|o| !o.eq_ignore_ascii_case(package.name()));
                 if conflicts_other && let Some(tx) = session.emitter() {
-                    let _ = tx.try_send(Event::PackageShortcutConflict(
+                    let _ = tx.send(Event::PackageShortcutConflict(
                         link_path.to_string_lossy().into_owned(),
                     ));
                 }
@@ -211,12 +211,12 @@ pub fn add(session: &Session, package: &Package) -> Fallible<()> {
 
             if let Some(tx) = session.emitter() {
                 let name = link_path.file_name().unwrap().to_str().unwrap().to_owned();
-                let _ = tx.try_send(Event::PackageShortcutAddProgress(name));
+                let _ = tx.send(Event::PackageShortcutAddProgress(name));
             }
         }
 
         if let Some(tx) = session.emitter() {
-            let _ = tx.try_send(Event::PackageShortcutAddDone);
+            let _ = tx.send(Event::PackageShortcutAddDone);
         }
     }
 
@@ -341,7 +341,7 @@ pub fn remove(session: &Session, package: &Package) -> Fallible<()> {
 
     if let Some(shortcuts) = package.manifest().shortcuts() {
         if let Some(tx) = session.emitter() {
-            let _ = tx.try_send(Event::PackageShortcutRemoveStart);
+            let _ = tx.send(Event::PackageShortcutRemoveStart);
         }
 
         for shortcut in shortcuts {
@@ -352,14 +352,14 @@ pub fn remove(session: &Session, package: &Package) -> Fallible<()> {
 
             if let Some(tx) = session.emitter() {
                 let shortcut_name = path.file_name().unwrap().to_str().unwrap().to_owned();
-                let _ = tx.try_send(Event::PackageShortcutRemoveProgress(shortcut_name));
+                let _ = tx.send(Event::PackageShortcutRemoveProgress(shortcut_name));
             }
 
             if path.exists() {
                 std::fs::remove_file(&path)?;
             } else {
                 if let Some(tx) = session.emitter() {
-                    let _ = tx.try_send(Event::PackageShortcutNotFound(
+                    let _ = tx.send(Event::PackageShortcutNotFound(
                         path.to_string_lossy().into_owned(),
                     ));
                 }
@@ -367,7 +367,7 @@ pub fn remove(session: &Session, package: &Package) -> Fallible<()> {
         }
 
         if let Some(tx) = session.emitter() {
-            let _ = tx.try_send(Event::PackageShortcutRemoveDone);
+            let _ = tx.send(Event::PackageShortcutRemoveDone);
         }
     }
     Ok(())

@@ -686,7 +686,7 @@ pub async fn update(session: &Session) -> Fallible<UpdateChanges> {
 
     if buckets.is_empty() {
         if let Some(tx) = session.emitter() {
-            let _ = tx.send(crate::Event::BucketUpdateDone).await;
+            let _ = tx.send(crate::Event::BucketUpdateDone);
         }
 
         return Ok(changes);
@@ -730,7 +730,7 @@ pub async fn update(session: &Session) -> Fallible<UpdateChanges> {
         }
 
         if let Some(tx) = emitter.as_ref() {
-            let _ = tx.send(crate::Event::BucketUpdateProgress(ctx)).await;
+            let _ = tx.send(crate::Event::BucketUpdateProgress(ctx));
         }
 
         if track_cache {
@@ -779,9 +779,7 @@ pub async fn update(session: &Session) -> Fallible<UpdateChanges> {
                 let mut ctx = BucketUpdateProgressContext::new(name.as_str());
 
                 if let Some(tx) = emitter.clone() {
-                    let _ = tx
-                        .send(crate::Event::BucketUpdateProgress(ctx.clone()))
-                        .await;
+                    let _ = tx.send(crate::Event::BucketUpdateProgress(ctx.clone()));
                 }
 
                 // Diff from the last successfully synced commit (see above). A
@@ -791,7 +789,7 @@ pub async fn update(session: &Session) -> Fallible<UpdateChanges> {
                     Ok(_) => {
                         if let Some(tx) = emitter {
                             ctx.set_succeeded();
-                            let _ = tx.send(crate::Event::BucketUpdateProgress(ctx)).await;
+                            let _ = tx.send(crate::Event::BucketUpdateProgress(ctx));
                         }
                         if track {
                             match baseline {
@@ -821,7 +819,7 @@ pub async fn update(session: &Session) -> Fallible<UpdateChanges> {
                     Err(err) => {
                         if let Some(tx) = emitter {
                             ctx.set_failed(&one_line(&err.to_string()));
-                            let _ = tx.send(crate::Event::BucketUpdateProgress(ctx)).await;
+                            let _ = tx.send(crate::Event::BucketUpdateProgress(ctx));
                         }
                         BucketUpdateOutcome::Full
                     }
@@ -877,7 +875,7 @@ pub async fn update(session: &Session) -> Fallible<UpdateChanges> {
     }
 
     if let Some(tx) = emitter {
-        let _ = tx.send(crate::Event::BucketUpdateDone).await;
+        let _ = tx.send(crate::Event::BucketUpdateDone);
     }
 
     Ok(changes)
@@ -1363,7 +1361,7 @@ mod tests {
 
     /// Drain the bucket-update states a session published.
     fn bucket_states(
-        rx: &mut tokio::sync::mpsc::Receiver<crate::Event>,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::Event>,
     ) -> Vec<(String, crate::bucket::BucketUpdateState)> {
         let mut states = Vec::new();
         while let Ok(event) = rx.try_recv() {

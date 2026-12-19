@@ -27,7 +27,7 @@
 //!   caller blocks on the work; rows live behind a `Mutex`.
 
 use crate::format::{truncate_visual, visible_width};
-use crate::output::style;
+use crate::output::{LiveScreen, style};
 use libscoop::package::download::{PackageVerifyProgressContext, VerifyState};
 use std::collections::HashMap;
 use std::io::{IsTerminal, Write};
@@ -109,12 +109,27 @@ impl State {
     /// Erase the block drawn by the previous frame, leaving the cursor on its
     /// first row. Nothing is flushed here: the caller sends the erase and the
     /// redrawn rows as one frame.
+    ///
+    /// Erase each physical row of the block individually (`ESC[K`) instead of
+    /// `ESC[0J` (erase display below): ConPTY expands `ESC[0J` into an
+    /// erase-line + newline walk down to the bottom of the screen, repainting
+    /// every row below the block on every frame. Physical rows are counted at
+    /// the current width, so wrapped rows from a resize are erased too.
     fn clear_block(&mut self) {
         let height = self.block_height(self.width());
         if height == 0 {
             return;
         }
-        let _ = write!(self.out, "\x1b[{}A\r\x1b[0J", height);
+        let _ = write!(self.out, "\x1b[{height}A\r");
+        for row in 0..height {
+            let _ = write!(self.out, "\x1b[2K");
+            if row + 1 < height {
+                let _ = write!(self.out, "\x1b[1B\r");
+            }
+        }
+        if height > 1 {
+            let _ = write!(self.out, "\x1b[{}A\r", height - 1);
+        }
         self.drawn.clear();
     }
 
@@ -191,12 +206,23 @@ impl State {
 
     /// Print a permanent line above the live rows, then redraw them.
     fn print_above(&mut self, line: &str) {
+        self.print_above_lines(std::iter::once(line));
+    }
+
+    /// Print a run of permanent lines above the live rows in one frame.
+    ///
+    /// A burst (a package's buffered script transcript) is erased and redrawn
+    /// once instead of once per line, so the block under it never flickers
+    /// line by line.
+    fn print_above_lines<'a>(&mut self, lines: impl IntoIterator<Item = &'a str>) {
         let _ = write!(self.out, "{SYNC_BEGIN}");
         let had_block = !self.drawn.is_empty();
         if had_block {
             self.clear_block();
         }
-        let _ = write!(self.out, "{}\r\n", one_line(line));
+        for line in lines {
+            let _ = write!(self.out, "{}\r\n", one_line(line));
+        }
         if !self.rows.is_empty() {
             self.draw();
         }
@@ -210,16 +236,68 @@ impl State {
         let _ = self.out.flush();
     }
 
+    /// Erase the drawn block and repaint the rows that remain.
+    ///
+    /// Used when a row is dropped while others are still live: the block height
+    /// changes, so the steady-state in-place `overwrite` (which assumes the
+    /// same height) would leave a stale line behind.
+    fn reflow(&mut self) {
+        let _ = write!(self.out, "{SYNC_BEGIN}");
+        if !self.drawn.is_empty() {
+            self.clear_block();
+        }
+        if !self.rows.is_empty() {
+            self.draw();
+        }
+        let _ = write!(self.out, "{SYNC_END}");
+        let _ = self.out.flush();
+    }
+
+    /// Repaint one row in place, leaving the other live rows untouched.
+    ///
+    /// The cursor sits on the line below the block and every rendered row is a
+    /// single physical line (truncated to `width - 1`), so row `index` starts
+    /// `drawn.len() - index` lines above: move up, overwrite that row, move
+    /// back down to the block's bottom. A download progress update therefore
+    /// never redraws the commit's progress/script row beneath it.
+    fn repaint_row(&mut self, index: usize) {
+        let width = self.width();
+        if width != self.drawn_width || self.drawn.len() != self.rows.len() || self.drawn.is_empty()
+        {
+            self.refresh();
+            return;
+        }
+        let limit = width.saturating_sub(1).max(1) as usize;
+        let line = self.render(&self.rows[index], limit);
+        if self.drawn[index] == line {
+            return;
+        }
+        let up = self.drawn.len() - index;
+        let _ = write!(
+            self.out,
+            "{SYNC_BEGIN}\x1b[{up}A\r{line}\x1b[K\r\x1b[{up}B{SYNC_END}"
+        );
+        self.drawn[index] = line;
+        let _ = self.out.flush();
+    }
+
     fn set_row(&mut self, id: &str, text: impl Into<String>, spin: bool) {
         let text = text.into();
-        match self.rows.iter_mut().find(|row| row.id == id) {
-            Some(row) => {
+        match self.rows.iter().position(|row| row.id == id) {
+            Some(index) => {
+                let row = &mut self.rows[index];
+                if row.text == text && row.spin == spin {
+                    return;
+                }
                 row.text = text;
                 row.spin = spin;
+                self.repaint_row(index);
             }
-            None => self.rows.push(Row::new(id, text, spin)),
+            None => {
+                self.rows.push(Row::new(id, text, spin));
+                self.refresh();
+            }
         }
-        self.refresh();
     }
 
     fn remove_row(&mut self, id: &str) -> bool {
@@ -527,7 +605,8 @@ impl BucketRows {
 
 // ── DownloadBar ─────────────────────────────────────────────────────────────
 
-/// Single aggregate download line.
+/// The live block of the download / commit phase: one aggregate download row,
+/// plus the transient progress row of the package being committed.
 ///
 /// Used by the download stage to show one self-updating line like:
 ///
@@ -536,15 +615,27 @@ impl BucketRows {
 /// Verification runs *inside* the download phase (each file is hashed as it
 /// lands), so the line carries its state instead of letting status lines fight
 /// for the terminal. The `· verifying n/m` segment only appears when the batch
-/// hashes files inline, and a package leaves the line only after it passes or
-/// fails — with verification off it leaves when it finishes downloading.
+/// hashes files inline, and a package leaves the line once its hash passes (or
+/// as soon as its bytes are in, with verification off); a failure keeps its ✗.
 ///
-/// One-off status lines emitted while the bar is active (cache hits, notes) go
-/// through [`note`](DownloadBar::note), which draws them *above* the bar
-/// instead of colliding with it.
+/// Install-while-downloading (`install_during_download`) commits a package the
+/// moment its own transfer finishes, while the rest keep downloading, so the
+/// commit transcript and the download row are live at the same time. Both live
+/// rows share this one renderer: permanent lines (commit headers, closures,
+/// script output, warnings) are drawn *above* the block through the
+/// [`LiveScreen`] implementation installed by the event loop, and the
+/// extracting counter ([`progress`](DownloadBar::progress)) is drawn *above*
+/// the download row. The download row is always preceded by one blank spacer
+/// row, so it stands apart from the transcript / extraction row above it.
+/// Settling the counter
+/// ([`progress_settle`](DownloadBar::progress_settle)) turns it into a
+/// permanent line in place instead of jumping over the download row.
 ///
 /// Call [`begin`], then [`update`] / [`update_verify`] on the progress events,
-/// then [`finish`] to move off the line.
+/// and [`finish`] when the whole batch has transferred. The block is drawn on
+/// **stderr**, and only when both streams are terminals: a redirected stdout
+/// means the run wants a plain log, and a redirected stderr would receive the
+/// cursor escapes instead of a screen.
 pub struct DownloadBar {
     state: State,
     active: bool,
@@ -558,6 +649,11 @@ pub struct DownloadBar {
     verify_done: u32,
     /// ident -> verification state, from its first verify event on.
     verify: HashMap<String, VerifyState>,
+    /// Manifest-script output held back while the block is live.
+    ///
+    /// The transcript is flushed above the block when the package's commit
+    /// ends; meanwhile only the newest line rides the transient row.
+    script: Vec<String>,
 }
 
 impl DownloadBar {
@@ -577,20 +673,32 @@ impl DownloadBar {
             verify_total: 0,
             verify_done: 0,
             verify: HashMap::new(),
+            script: Vec::new(),
         }
     }
 
-    /// Whether progress bars will be shown at all (i.e. stdout is a terminal).
+    /// Whether the live block will be shown at all.
     ///
-    /// Off a TTY nothing is drawn, so the event loop can fall back to the
-    /// handler's plain status lines instead of swallowing them.
+    /// Both streams must be terminals: the block is drawn on stderr, so a
+    /// redirected stderr would receive the cursor escapes instead of a screen,
+    /// while a redirected stdout says the run wants a plain log rather than a
+    /// live display. Off a terminal nothing is drawn, so the event loop can
+    /// fall back to the handler's plain status lines instead of swallowing
+    /// them.
     pub fn visible() -> bool {
-        std::io::stdout().is_terminal()
+        std::io::stdout().is_terminal() && std::io::stderr().is_terminal()
     }
 
     /// Whether an aggregate row is currently being drawn.
     pub fn is_active(&self) -> bool {
         self.active
+    }
+
+    /// Whether any row of the block is on screen — the download row or a
+    /// commit's progress row. Permanent output may only be printed above the
+    /// rows while this holds.
+    pub fn live(&self) -> bool {
+        self.active || !self.state.drawn.is_empty()
     }
 
     /// Start drawing the download row for `packages` (`(ident, total_bytes)`),
@@ -607,18 +715,45 @@ impl DownloadBar {
         self.verify_done = 0;
         if packages.is_empty() || !DownloadBar::visible() {
             // A previous line (another package's download) must not survive a
-            // batch that draws nothing.
-            if self.active {
-                self.active = false;
-                self.state.remove_row("download");
-                self.state.clear();
+            // batch that draws nothing. The progress row of a commit that is
+            // still running stays: it belongs to the install, not the batch.
+            self.active = false;
+            let mut changed = self.state.remove_row("download");
+            changed |= self.state.remove_row("download-gap");
+            if changed {
+                self.state.reflow();
             }
             return;
         }
         self.pkgs = packages.to_vec();
         self.active = true;
         let text = self.line();
-        self.state.set_row("download", text, false);
+        self.show_download_row(text);
+    }
+
+    /// Create or update the download row with its leading blank spacer.
+    ///
+    /// The download bar is always preceded by one blank row so it stands
+    /// apart from the transcript / extraction row above it. A commit that
+    /// already opened its progress row keeps it above this spacer.
+    fn show_download_row(&mut self, text: String) {
+        if !self.state.rows.iter().any(|r| r.id == "download-gap") {
+            if let Some(dl) = self.state.rows.iter().position(|r| r.id == "download") {
+                self.state
+                    .rows
+                    .insert(dl, Row::new("download-gap", "", false));
+            } else {
+                self.state.rows.push(Row::new("download-gap", "", false));
+            }
+        }
+        match self.state.rows.iter().position(|r| r.id == "download") {
+            Some(index) => {
+                self.state.rows[index].text = text;
+                self.state.rows[index].spin = false;
+            }
+            None => self.state.rows.push(Row::new("download", text, false)),
+        }
+        self.state.refresh();
     }
 
     /// Report that `ident` has `done` bytes downloaded (package cumulative).
@@ -646,66 +781,136 @@ impl DownloadBar {
         self.state.set_row("download", text, false);
     }
 
-    /// Restart the row for `packages`, carrying over the bytes already
-    /// transferred (`done`) so a bar that stepped aside for a commit resumes in
-    /// place instead of dropping back to 0%.
-    ///
-    /// The verification counters restart too: the packages that were being
-    /// hashed are the ones just installed, so the `· verifying n/m` segment
-    /// would otherwise keep stale numbers.
-    pub fn resume(&mut self, packages: &[(String, u64)], done: &HashMap<String, u64>) {
-        self.begin(packages, 0);
-        if !self.active {
+    /// Show (or update) the transient progress row *above* the download row —
+    /// the extracting counter of the package currently being committed. The
+    /// download bar's own spacer stays directly before the download row.
+    pub fn progress(&mut self, text: &str) {
+        if let Some(index) = self.state.rows.iter().position(|r| r.id == "progress") {
+            if self.state.rows[index].text == text {
+                return;
+            }
+            self.state.rows[index].text = text.to_owned();
+            self.state.repaint_row(index);
             return;
         }
-        for (ident, _) in &self.pkgs {
-            if let Some(transferred) = done.get(ident) {
-                self.done.insert(ident.clone(), *transferred);
-            }
+        if let Some(gap) = self.state.rows.iter().position(|r| r.id == "download-gap") {
+            self.state
+                .rows
+                .insert(gap, Row::new("progress", text, false));
+        } else if let Some(dl) = self.state.rows.iter().position(|r| r.id == "download") {
+            self.state
+                .rows
+                .insert(dl, Row::new("progress", text, false));
+        } else {
+            self.state.rows.push(Row::new("progress", text, false));
         }
-        let text = self.line();
-        self.state.set_row("download", text, false);
+        self.state.refresh();
+    }
+
+    /// Drop the transient progress row, keeping the download row (and its
+    /// leading blank spacer) unchanged.
+    pub fn progress_end(&mut self) {
+        if self.state.remove_row("progress") {
+            self.state.reflow();
+        }
+    }
+
+    /// Turn the transient progress row into a permanent line above the
+    /// remaining live rows in one frame: the extraction detail stays where it
+    /// was, and the download bar (with its spacer) stays below it.
+    pub fn progress_settle(&mut self, text: &str) -> bool {
+        if self.state.drawn.is_empty() || !self.state.remove_row("progress") {
+            return false;
+        }
+        self.state.print_above_lines(std::iter::once(text));
+        true
+    }
+
+    /// Buffer one manifest-script line for the package's transcript.
+    ///
+    /// Script output is permanent output: it belongs in scrollback, not in a
+    /// transient live row. Lines are buffered here and flushed in one frame
+    /// (the event loop flushes on a short timer / line threshold and at the
+    /// package's commit boundary), so a chatty script does not tear the live
+    /// block once per line while every line still survives the run.
+    pub fn script(&mut self, text: impl AsRef<str>) {
+        self.script.push(text.as_ref().to_owned());
+    }
+
+    /// Number of script lines waiting in the transcript buffer.
+    pub fn script_len(&self) -> usize {
+        self.script.len()
+    }
+
+    /// Flush the buffered script transcript above the live rows in one frame.
+    ///
+    /// Returns the lines instead when there is no live block to draw above
+    /// (the caller then prints them through its normal permanent-output path);
+    /// this keeps redirected / non-pipelined runs on stdout.
+    pub fn flush_script(&mut self) -> Option<Vec<String>> {
+        if self.script.is_empty() {
+            return None;
+        }
+        let lines = std::mem::take(&mut self.script);
+        if self.state.drawn.is_empty() {
+            return Some(lines);
+        }
+        self.state
+            .print_above_lines(lines.iter().map(String::as_str));
+        None
     }
 
     /// Draw a one-off status line *above* the active bar.
     pub fn note(&mut self, msg: impl AsRef<str>) {
-        if self.active {
+        if self.live() {
             self.state.print_above(msg.as_ref());
         }
     }
 
-    /// Finish the row (remove it) and reset. No-op if not active.
+    /// Remove the download row (the batch transferred everything) and reset its
+    /// state. A commit's progress row may still be live — it is left alone.
     pub fn finish(&mut self) {
-        if self.active {
-            self.active = false;
-            self.state.remove_row("download");
-            self.state.clear();
-        }
         self.pkgs.clear();
         self.done.clear();
         self.verify.clear();
         self.verify_done = 0;
         self.verify_total = 0;
+        if self.active {
+            self.active = false;
+            let mut changed = self.state.remove_row("download");
+            // The spacer belongs to the download bar; a live progress row
+            // remains on its own.
+            changed |= self.state.remove_row("download-gap");
+            if changed {
+                self.state.reflow();
+            }
+        }
     }
 
     /// The composed line, independent of the terminal so it can be tested:
-    /// `  downloading 1/2 · verifying 3/4 15 MB ████░░ 45% ▸ git ✓ · node 45%`.
+    /// `  downloading 1/2 · verifying 3/4 15 MB ████░░ 45% ▸ git verifying · node 45%`.
     fn line(&self) -> String {
         let grand: u64 = self.pkgs.iter().map(|(_, t)| t).sum();
         let done_sum: u64 = self.done.values().sum();
         let total = self.pkgs.len();
 
         // The `n/m` pair counts packages still downloading; the tail lists
-        // every package that has not finished hashing. With verification off
-        // the tail keeps the original behaviour: a package leaves the line as
-        // soon as its bytes are in.
+        // every package that still has something to report — bytes arriving, a
+        // hash running, or a failure. A package whose hash passed has nothing
+        // left to say and leaves the tail: letting it stay would grow the line
+        // with finished packages until the truncation at the terminal width cut
+        // the still-downloading ones off the end.
         let mut downloading = 0usize;
         let mut visible: Vec<(&str, u64, u64)> = Vec::new();
         for (id, t) in &self.pkgs {
             let d = self.done.get(id.as_str()).copied().unwrap_or(0);
             if d < *t {
                 downloading += 1;
-            } else if self.verify_total == 0 {
+            } else if self.verify_total == 0
+                || matches!(self.verify.get(id.as_str()), Some(VerifyState::Passed))
+            {
+                // Bytes in and nothing left to wait for: either this batch does
+                // not hash, or this package's hash already passed.
                 continue;
             }
             visible.push((id.as_str(), d, *t));
@@ -726,7 +931,7 @@ impl DownloadBar {
         let pct = (done_sum * 100).checked_div(grand).unwrap_or(0).min(100);
 
         // Package states: percentage while the bytes are still arriving, then
-        // the verification result — `git ✓ · node ✗ · ffmpeg 45%`.
+        // the verification state — `git verifying · node ✗ · ffmpeg 45%`.
         let list = visible
             .iter()
             .map(|(id, d, t)| {
@@ -739,7 +944,6 @@ impl DownloadBar {
                     // would freeze it on a stale percentage instead of ✗.
                     Some(VerifyState::Failed) => format!("{} {}", name, style::danger("✗")),
                     _ if d < t => format!("{} {p}%", name, p = ((*d * 100) / (*t).max(1)).min(100)),
-                    Some(VerifyState::Passed) => format!("{} {}", name, style::success("✓")),
                     // Bytes are in; the hash result has not arrived yet.
                     _ => format!("{} {}", name, style::dim(hok_i18n::t!("detail.verifying"))),
                 }
@@ -795,15 +999,59 @@ impl DownloadBar {
     }
 }
 
+/// The block as a permanent-output sink.
+///
+/// Installed by the sync event loop for the duration of the download phase.
+/// Every method reports `false` when nothing is drawn, which is what sends the
+/// line back to its own stream (a redirected run, or a phase that draws no
+/// rows at all).
+impl LiveScreen for Mutex<DownloadBar> {
+    fn line(&self, text: &str) -> bool {
+        let mut bar = self.lock().unwrap_or_else(|e| e.into_inner());
+        if !bar.live() {
+            return false;
+        }
+        bar.note(text);
+        true
+    }
+
+    fn progress(&self, text: &str) -> bool {
+        if !DownloadBar::visible() {
+            return false;
+        }
+        self.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .progress(text);
+        true
+    }
+
+    fn progress_end(&self) -> bool {
+        if !DownloadBar::visible() {
+            return false;
+        }
+        self.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .progress_end();
+        true
+    }
+
+    fn progress_settle(&self, text: &str) -> bool {
+        if !DownloadBar::visible() {
+            return false;
+        }
+        self.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .progress_settle(text)
+    }
+}
+
 impl Drop for DownloadBar {
     fn drop(&mut self) {
-        // A command that errors out mid-download must not leave the transient
-        // line behind.
-        if self.active {
-            self.active = false;
-            self.state.remove_row("download");
-            self.state.clear();
-        }
+        // A command that errors out mid-download must not leave any of the
+        // transient rows behind.
+        self.active = false;
+        self.state.rows.clear();
+        self.state.clear();
     }
 }
 
@@ -812,7 +1060,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
-    /// A bar in a known state: `git` fully downloaded and verified, `7zip`
+    /// A bar in a known state: `git` fully downloaded and being hashed, `7zip`
     /// still downloading, with `verify_total` files in the batch.
     fn prepared_bar() -> DownloadBar {
         let mut bar = DownloadBar::new();
@@ -822,20 +1070,38 @@ mod tests {
         bar.verify_total = 4;
         bar.verify_done = 3;
         bar.verify
-            .insert("main/git".to_owned(), VerifyState::Passed);
+            .insert("main/git".to_owned(), VerifyState::Checking);
         bar
     }
 
-    /// The one-line shape: downloading count, verifying counter, the finished
-    /// package's mark and the downloading package's percentage. The words are
-    /// localized, so only the structural markers are asserted.
+    /// The one-line shape: downloading count, verifying counter, a package
+    /// whose bytes are in (still being hashed) and the downloading package's
+    /// percentage. The words are localized, so only the structural markers are
+    /// asserted.
     #[test]
     fn line_folds_verification_into_the_download_line() {
         let line = prepared_bar().line();
         assert!(line.contains("1/2"), "downloading count: {line}");
         assert!(line.contains("3/4"), "verifying counter: {line}");
-        assert!(line.contains('✓'), "passed package marked: {line}");
+        assert!(line.contains("git"), "bytes-in package stays: {line}");
         assert!(line.contains("45%"), "downloading package keeps %: {line}");
+    }
+
+    /// A package whose hash passed has nothing left to report: it leaves the
+    /// tail, or a long batch would fill the line with `✓` and the truncation at
+    /// the terminal width would cut the still-downloading packages off the end.
+    #[test]
+    fn a_verified_package_leaves_the_tail() {
+        let mut bar = prepared_bar();
+        bar.verify
+            .insert("main/git".to_owned(), VerifyState::Passed);
+        let line = bar.line();
+        assert!(!line.contains("git"), "verified package left: {line}");
+        assert!(line.contains("7zip"), "in-flight package stays: {line}");
+        assert!(
+            line.contains("1/2"),
+            "the batch counter is unchanged: {line}"
+        );
     }
 
     /// A package whose bytes are in but whose result has not arrived yet is
@@ -1005,7 +1271,11 @@ mod tests {
         state.width_override = Some(10);
         state.refresh();
         let out = drain(&buf);
-        assert!(out.starts_with("\x1b[?2026h\x1b[2A\r\x1b[0J"), "{out}");
+        assert!(
+            out.starts_with("\x1b[?2026h\x1b[2A\r\x1b[2K\x1b[1B\r\x1b[2K\x1b[1A\r"),
+            "{out}"
+        );
+        assert!(!out.contains("\x1b[0J"), "no full-display erase: {out}");
         assert!(out.contains("\x1b[2K012345678\r\n"), "{out}");
     }
 
@@ -1038,7 +1308,7 @@ mod tests {
         state.print_above("\u{2713} alpha");
         assert_eq!(
             drain(&buf),
-            "\x1b[?2026h\x1b[2A\r\x1b[0J\u{2713} alpha\r\n\x1b[2Kbeta\r\n\x1b[?2026l"
+            "\x1b[?2026h\x1b[2A\r\x1b[2K\x1b[1B\r\x1b[2K\x1b[1A\r\u{2713} alpha\r\n\x1b[2Kbeta\r\n\x1b[?2026l"
         );
     }
 
@@ -1047,5 +1317,302 @@ mod tests {
     fn messages_are_flattened_to_a_single_line() {
         assert_eq!(one_line("a\nb\rc\td"), "a b c d");
         assert_eq!(one_line("\x1b[32mok\x1b[0m"), "\x1b[32mok\x1b[0m");
+    }
+
+    // ── pipelined block (download row + commit progress row) ───────────────
+
+    /// A bar over a test sink, so the row arithmetic can be asserted without a
+    /// terminal.
+    fn test_bar(width: u16) -> (DownloadBar, SharedBuf) {
+        let (state, buf) = test_state(width);
+        (
+            DownloadBar {
+                state,
+                active: false,
+                pkgs: Vec::new(),
+                done: HashMap::new(),
+                verify_total: 0,
+                verify_done: 0,
+                verify: HashMap::new(),
+                script: Vec::new(),
+            },
+            buf,
+        )
+    }
+
+    /// Start a bar with one package still transferring, including the blank
+    /// spacer row that always precedes the download bar.
+    fn transferring_bar(width: u16) -> (DownloadBar, SharedBuf) {
+        let (mut bar, buf) = test_bar(width);
+        bar.pkgs = vec![("main/git".to_owned(), 100)];
+        bar.done.insert("main/git".to_owned(), 40);
+        bar.active = true;
+        let text = bar.line();
+        bar.show_download_row(text);
+        drain(&buf);
+        (bar, buf)
+    }
+
+    /// The download bar is always preceded by a blank row, so it is separated
+    /// from the transcript above it even without an extraction counter.
+    #[test]
+    fn the_download_row_is_preceded_by_a_blank_spacer() {
+        let (mut bar, buf) = test_bar(40);
+        bar.pkgs = vec![("main/git".to_owned(), 100)];
+        bar.done.insert("main/git".to_owned(), 40);
+        bar.active = true;
+        let text = bar.line();
+        bar.show_download_row(text);
+        let out = drain(&buf);
+        assert!(
+            out.starts_with("\x1b[?2026h\x1b[2K\r\n\x1b[2K"),
+            "a blank row is drawn before the download line: {out}"
+        );
+        let ids: Vec<&str> = bar.state.rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["download-gap", "download"]);
+    }
+
+    /// Install-while-downloading draws the extracting counter above the
+    /// download row's blank spacer.
+    #[test]
+    fn the_commit_counter_is_a_row_above_the_download_row_with_a_spacer() {
+        let (mut bar, buf) = transferring_bar(40);
+        bar.progress("  extracting 3/7");
+        let ids: Vec<&str> = bar.state.rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["progress", "download-gap", "download"]);
+        assert_eq!(bar.state.rows[1].text, "", "the spacer row is blank");
+        let out = drain(&buf);
+        let progress = out.find("extracting 3/7").expect("progress row drawn");
+        let download = out.find("100 B").expect("download row stays");
+        assert!(progress < download, "progress above download: {out}");
+        assert!(
+            out.contains("extracting 3/7\x1b[K\r\n\x1b[K\r\n"),
+            "a blank row sits between the bars: {out}"
+        );
+    }
+
+    /// A permanent line (commit header, closure, script output) is drawn above
+    /// all live rows, which are repainted afterwards.
+    #[test]
+    fn a_permanent_line_is_drawn_above_both_rows() {
+        let (mut bar, buf) = transferring_bar(40);
+        bar.progress("  extracting 3/7");
+        drain(&buf);
+        bar.note("\u{2713} git");
+        let out = drain(&buf);
+        let above = out.find("\u{2713} git").expect("line drawn");
+        assert!(
+            out.starts_with("\x1b[?2026h\x1b[3A\r\x1b[2K\x1b[1B\r\x1b[2K\x1b[1B\r\x1b[2K\x1b[2A\r"),
+            "erases the three-row block first: {out}"
+        );
+        assert!(
+            out[above..].contains("extracting 3/7"),
+            "all rows are repainted: {out}"
+        );
+    }
+
+    /// A download progress update rewrites only its own row: the commit's
+    /// extracting/spacer rows above are not touched.
+    #[test]
+    fn a_download_update_repaints_only_the_download_row() {
+        let (mut bar, buf) = transferring_bar(120);
+        bar.progress("  extracting 3/7");
+        drain(&buf);
+        let before = flush_count(&buf);
+
+        bar.update("main/git", 50);
+        let out = drain(&buf);
+        assert!(out.starts_with("\x1b[?2026h\x1b[1A\r"), "{out}");
+        assert!(out.contains("50%"), "new download text: {out}");
+        assert!(!out.contains("extracting"), "install row untouched: {out}");
+        assert!(
+            out.ends_with("\x1b[1B\x1b[?2026l"),
+            "cursor back below: {out}"
+        );
+        assert_eq!(flush_count(&buf) - before, 1, "one frame, one flush");
+    }
+
+    /// The commit's transient row update is likewise confined to that row.
+    #[test]
+    fn a_commit_update_repaints_only_the_progress_row() {
+        let (mut bar, buf) = transferring_bar(120);
+        bar.progress("  extracting 3/7");
+        drain(&buf);
+
+        bar.progress("  extracting 4/7");
+        let out = drain(&buf);
+        assert!(out.starts_with("\x1b[?2026h\x1b[3A\r"), "{out}");
+        assert!(out.contains("extracting 4/7"), "new counter: {out}");
+        assert!(!out.contains("100 B"), "download row untouched: {out}");
+        assert!(
+            out.ends_with("\x1b[3B\x1b[?2026l"),
+            "cursor back below: {out}"
+        );
+    }
+
+    /// Settling the extraction counter turns it into a permanent line in the
+    /// same frame: the detail stays above the download row instead of jumping
+    /// over it, and the spacer row disappears with the transient row.
+    #[test]
+    fn progress_settle_promotes_above_the_download_row_in_one_frame() {
+        let (mut bar, buf) = transferring_bar(40);
+        bar.progress("  extracting 3/7");
+        drain(&buf);
+        let before = flush_count(&buf);
+
+        assert!(bar.progress_settle("  extracting 3/7 done"));
+        let out = drain(&buf);
+        let line = out.find("extracting 3/7 done").expect("permanent line");
+        let download = out.find("100 B").expect("download row");
+        assert!(line < download, "settled line sits above download: {out}");
+        assert!(
+            out.starts_with("\x1b[?2026h\x1b[3A\r\x1b[2K\x1b[1B\r\x1b[2K\x1b[1B\r\x1b[2K\x1b[2A\r"),
+            "one erase of the old three-row block: {out}"
+        );
+        let ids: Vec<&str> = bar.state.rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["download-gap", "download"],
+            "progress row is gone; download keeps its spacer"
+        );
+        assert!(
+            out.contains("extracting 3/7 done\r\n\x1b[2K\r\n\x1b[2K"),
+            "settled line stays above the spacer and download row: {out}"
+        );
+        assert_eq!(flush_count(&buf) - before, 1, "one frame, one flush");
+    }
+
+    /// Re-setting a row to the text it already shows writes nothing.
+    #[test]
+    fn an_unchanged_row_update_is_a_no_op() {
+        let (mut bar, buf) = transferring_bar(40);
+        drain(&buf);
+        let before = flush_count(&buf);
+
+        bar.update("main/git", 40);
+        assert_eq!(drain(&buf), "", "no bytes for an unchanged row");
+        assert_eq!(flush_count(&buf), before, "no flush either");
+    }
+
+    /// Ending the extracting counter drops only its row; the download row keeps
+    /// running.
+    #[test]
+    fn progress_end_keeps_the_download_row() {
+        let (mut bar, buf) = transferring_bar(40);
+        bar.progress("  extracting 3/7");
+        drain(&buf);
+        bar.progress_end();
+        let ids: Vec<&str> = bar.state.rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["download-gap", "download"]);
+        let out = drain(&buf);
+        assert!(out.contains("100 B"), "{out}");
+        assert!(!out.contains("extracting"), "{out}");
+    }
+
+    /// The transfer row leaving the screen must not take a commit's live
+    /// progress row with it.
+    #[test]
+    fn finish_keeps_a_live_progress_row() {
+        let (mut bar, buf) = transferring_bar(40);
+        bar.progress("  extracting 3/7");
+        drain(&buf);
+        bar.finish();
+        assert!(!bar.is_active());
+        assert_eq!(bar.state.rows.len(), 1);
+        assert_eq!(bar.state.rows[0].id, "progress");
+        let out = drain(&buf);
+        assert!(out.contains("extracting"), "{out}");
+        assert!(!out.contains("100 B"), "the download row left: {out}");
+    }
+
+    /// With nothing drawn the block takes no permanent lines, so a redirected
+    /// run (or a phase that draws nothing) keeps its own stream.
+    #[test]
+    fn a_block_without_rows_takes_no_permanent_lines() {
+        let (bar, _buf) = test_bar(40);
+        assert!(!Mutex::new(bar).line("plain line"));
+
+        let (mut bar, _buf) = test_bar(40);
+        bar.progress("  extracting 1/2");
+        assert_eq!(bar.state.rows.len(), 1, "no spacer without a download row");
+        assert_eq!(bar.state.rows[0].id, "progress");
+        assert!(Mutex::new(bar).line("line above the counter"));
+    }
+
+    /// A chatty manifest script is buffered as permanent transcript and only
+    /// drawn when flushed, never riding or tearing the live block.
+    #[test]
+    fn script_output_is_buffered_then_flushed_above_the_block() {
+        let (mut bar, buf) = transferring_bar(40);
+        bar.script("  Try applying crack patch...");
+        bar.script("  True");
+        assert_eq!(
+            drain(&buf),
+            "",
+            "script lines wait for the batch flush, not a per-line repaint"
+        );
+        assert_eq!(bar.state.rows.len(), 2, "download spacer + download row");
+        assert_eq!(bar.script.len(), 2, "both lines held for the transcript");
+
+        assert!(
+            bar.flush_script().is_none(),
+            "a live block takes the lines above it"
+        );
+        let out = drain(&buf);
+        assert!(
+            out.starts_with("\x1b[?2026h\x1b[2A\r\x1b[2K\x1b[1B\r\x1b[2K\x1b[1A\r"),
+            "one erase of the two-row block: {out}"
+        );
+        assert!(out.contains("Try applying crack patch"), "{out}");
+        assert!(out.contains("True"), "{out}");
+        assert!(out.contains("100 B"), "download row redrawn: {out}");
+        assert_eq!(bar.state.rows.len(), 2);
+        assert!(bar.script.is_empty(), "the buffer is drained");
+    }
+
+    /// With no live rows the transcript is handed back to the caller so the
+    /// normal output path can print it on stdout.
+    #[test]
+    fn script_flush_without_a_live_block_returns_the_lines() {
+        let (mut bar, buf) = test_bar(40);
+        bar.script("line one");
+        bar.script("line two");
+        let lines = bar.flush_script().expect("handed back");
+        assert_eq!(lines, vec!["line one".to_owned(), "line two".to_owned()]);
+        assert_eq!(drain(&buf), "", "nothing drawn by the bar");
+        assert!(bar.flush_script().is_none(), "buffer already drained");
+    }
+
+    /// At the commit boundary the held transcript is flushed above the block
+    /// in one frame.
+    #[test]
+    fn script_transcript_is_flushed_above_the_block_in_one_frame() {
+        let (mut bar, buf) = transferring_bar(40);
+        bar.script("  Try applying crack patch...");
+        bar.script("  [Portable Mode]: Migrating user config data . . .");
+        drain(&buf);
+
+        bar.flush_script();
+        let out = drain(&buf);
+        assert!(
+            out.starts_with("\x1b[?2026h\x1b[2A\r\x1b[2K\x1b[1B\r\x1b[2K\x1b[1A\r"),
+            "one erase of the block: {out}"
+        );
+        let first = out.find("Try applying crack patch").expect("first line");
+        let second = out
+            .find("[Portable Mode]: Migrating user config data")
+            .expect("second line");
+        let download = out.find("100 B").expect("download row");
+        assert!(first < second, "transcript keeps its order: {out}");
+        assert!(
+            second < download,
+            "transcript lands above the download row: {out}"
+        );
+        assert_eq!(
+            bar.state.rows.len(),
+            2,
+            "download spacer and download row remain"
+        );
+        assert!(bar.script.is_empty(), "the buffer is drained");
     }
 }

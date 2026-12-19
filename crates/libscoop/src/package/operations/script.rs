@@ -29,7 +29,7 @@ enum SpawnStream {
 /// wait loop on a full pipe buffer.
 fn forward_script_pipe(
     mut reader: BufReader<impl Read>,
-    tx: Option<mpsc::Sender<Event>>,
+    tx: Option<mpsc::UnboundedSender<Event>>,
     which: SpawnStream,
 ) {
     let mut buf = Vec::new();
@@ -48,7 +48,7 @@ fn forward_script_pipe(
                         SpawnStream::Stdout => Event::ScriptStdout(line.to_owned()),
                         SpawnStream::Stderr => Event::ScriptStderr(line.to_owned()),
                     };
-                    let _ = tx.try_send(ev);
+                    let _ = tx.send(ev);
                 }
             }
             Err(_) => break,
@@ -507,7 +507,7 @@ async fn run_script_engine(
                             PsChannel::Warning => Event::ScriptWarning(line),
                             PsChannel::Error => Event::ScriptStderr(line),
                         };
-                        let _ = tx.try_send(ev);
+                        let _ = tx.send(ev);
                     }
                 }
             };

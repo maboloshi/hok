@@ -41,13 +41,110 @@
 //! - result_line / result_message_line: bucket-scan report lines
 //!   (`SYM name  detail` / `SYM name: message`, from [`ResultMark`]).
 //! - field / named: structured label/value lines.
+//!
+//! # Live rows
+//!
+//! The sync event loop draws its download/commit rows through a
+//! [`LiveScreen`]. While rows are on screen every permanent line is routed
+//! *above* them instead of colliding with them. The routing lives here rather
+//! than in [`crate::cui`] because it must also cover the synchronous
+//! [`Output`](libscoop::output::Output) sink: install code calls
+//! `session.output()`, which would otherwise print straight to stdout in the
+//! middle of the live block.
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 static COLOR_ENABLED: AtomicBool = AtomicBool::new(true);
 static SHOW_STEPS: AtomicBool = AtomicBool::new(false);
 static SHOW_DETAILS: AtomicBool = AtomicBool::new(false);
+
+/// A live block of rows that permanent output must not overwrite.
+///
+/// The sync event loop draws the aggregate download row, plus (in the
+/// pipelined install mode) the extracting counter of the package being
+/// committed, and installs that block here. While rows are on screen every
+/// permanent line the CLI prints goes through [`line`](LiveScreen::line)
+/// instead of straight to stdout/stderr, so a commit transcript lands *above*
+/// the download row it belongs to while the transfers keep updating below it.
+///
+/// Each method reports whether it took the text: `false` means nothing is
+/// drawn, and the caller falls back to its own stream. That is what keeps a
+/// redirected run (no terminal, no rows) byte-identical to the old output.
+pub trait LiveScreen: Send + Sync {
+    /// Draw one permanent line above the live rows.
+    fn line(&self, text: &str) -> bool;
+    /// Replace the transient progress row (an in-place counter).
+    fn progress(&self, text: &str) -> bool;
+    /// Drop the transient progress row.
+    fn progress_end(&self) -> bool;
+    /// Replace the transient progress row with a permanent line above the
+    /// remaining live rows in one frame.
+    fn progress_settle(&self, text: &str) -> bool;
+}
+
+/// The live block installed by the sync event loop, if any.
+///
+/// Process-wide like the verbosity flags: one command runs at a time, and the
+/// event loop owns the block for exactly its own lifetime.
+static LIVE_SCREEN: Mutex<Option<Arc<dyn LiveScreen>>> = Mutex::new(None);
+
+/// Install (or clear) the [`LiveScreen`] that permanent output is routed to.
+pub fn set_live_screen(screen: Option<Arc<dyn LiveScreen>>) {
+    *LIVE_SCREEN.lock().unwrap_or_else(|e| e.into_inner()) = screen;
+}
+
+fn live_screen() -> Option<Arc<dyn LiveScreen>> {
+    LIVE_SCREEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Whether a live block is installed for this run (an interactive terminal).
+///
+/// Lets a renderer decide whether to promote a transient row into a permanent
+/// line above the block without changing redirected output.
+pub fn has_live_screen() -> bool {
+    live_screen().is_some()
+}
+
+/// The routing decision itself, split out so it is testable without the
+/// process-wide screen.
+fn route(screen: Option<&dyn LiveScreen>, text: &str) -> bool {
+    screen.is_some_and(|screen| screen.line(text))
+}
+
+/// Route one permanent line: the live block if it took it, `stdout` otherwise.
+fn emit(text: impl AsRef<str>) {
+    if route(live_screen().as_deref(), text.as_ref()) {
+        return;
+    }
+    println!("{}", text.as_ref());
+}
+
+/// The `stderr` counterpart of [`emit`].
+fn emit_err(text: impl AsRef<str>) {
+    if route(live_screen().as_deref(), text.as_ref()) {
+        return;
+    }
+    eprintln!("{}", text.as_ref());
+}
+
+/// Print one already-formatted permanent line (no styling, no indent).
+///
+/// The escape hatch for a caller that composes its own line (the event
+/// handler's PowerShell script output) but still has to respect the live
+/// block above it.
+pub fn line(text: impl AsRef<str>) {
+    emit(text);
+}
+
+/// The `stderr` counterpart of [`line`].
+pub fn line_err(text: impl AsRef<str>) {
+    emit_err(text);
+}
 
 /// Enable or disable colored output.
 pub fn set_color_enabled(enabled: bool) {
@@ -187,17 +284,17 @@ pub fn step(sentence: impl AsRef<str>, object: Option<impl AsRef<str>>) {
             if let Some(i) = sentence.find(o)
                 && !o.is_empty()
             {
-                println!(
+                emit(format!(
                     "  {}{}{}",
                     style::dim(&sentence[..i]),
                     o,
                     style::dim(&sentence[i + o.len()..])
-                );
+                ));
             } else {
-                println!("  {}", style::dim(sentence));
+                emit(format!("  {}", style::dim(sentence)));
             }
         }
-        None => println!("  {}", style::dim(sentence)),
+        None => emit(format!("  {}", style::dim(sentence))),
     }
 }
 
@@ -212,21 +309,21 @@ pub fn detail(msg: impl AsRef<str>) {
     if !show_details() {
         return;
     }
-    eprintln!("  {}", style::dim(msg.as_ref()));
+    emit_err(format!("  {}", style::dim(msg.as_ref())));
 }
 
 /// Section heading: `:: resolving...` (accent bold).
 pub fn header(msg: impl AsRef<str>) {
-    println!(
+    emit(format!(
         "\n{} {}",
         style::accent_bold("::"),
         style::accent_bold(msg.as_ref())
-    );
+    ));
 }
 
 /// Informational side note (dim).
 pub fn info(msg: impl AsRef<str>) {
-    println!("{}", style::dim(msg.as_ref()));
+    emit(style::dim(msg.as_ref()));
 }
 
 /// Post-install notes, framed the way upstream `show_notes` does
@@ -257,7 +354,7 @@ pub fn notes(notes: impl AsRef<str>) {
 /// `WARN` prefix, and must not move to stderr (upstream writes it with
 /// `Write-Host`, and hok's stdout carries the install transcript).
 pub fn suggest(msg: impl AsRef<str>) {
-    println!("{}", style::warning(msg.as_ref()));
+    emit(style::warning(msg.as_ref()));
 }
 
 /// Informational side note on **stderr** (dim).
@@ -266,17 +363,25 @@ pub fn suggest(msg: impl AsRef<str>) {
 /// `hok config -j` prints one JSON document there, and a path line before it
 /// would break every consumer that parses that document.
 pub fn note(msg: impl AsRef<str>) {
-    eprintln!("{}", style::dim(msg.as_ref()));
+    emit_err(style::dim(msg.as_ref()));
 }
 
 /// Warning message (yellow bold prefix, to stderr).
 pub fn warn(msg: impl AsRef<str>) {
-    eprintln!("{} {m}", style::warning_bold("WARN"), m = msg.as_ref());
+    emit_err(format!(
+        "{} {m}",
+        style::warning_bold("WARN"),
+        m = msg.as_ref()
+    ));
 }
 
 /// Error message (red bold prefix, to stderr).
 pub fn err(msg: impl AsRef<str>) {
-    eprintln!("{} {m}", style::danger_bold("ERROR"), m = msg.as_ref());
+    emit_err(format!(
+        "{} {m}",
+        style::danger_bold("ERROR"),
+        m = msg.as_ref()
+    ));
 }
 
 /// Which PowerShell stream a script output line belongs to (drives its colour).
@@ -312,8 +417,7 @@ pub fn script_line(stream: ScriptStream, text: impl AsRef<str>) -> String {
 
 /// Status/note line (dim), with a trailing ellipsis for live progress feel.
 pub fn status(msg: impl AsRef<str>) {
-    println!("{}", status_line(msg));
-    let _ = std::io::stdout().flush();
+    emit(status_line(msg));
 }
 
 /// The dim "  {msg}..." status line as a styled string, without printing.
@@ -343,8 +447,43 @@ pub fn status_line(msg: impl AsRef<str>) -> String {
 /// [`status`] so a live progress row reads as one of the verb-status lines, and
 /// it never adds a trailing newline — the emitting stage terminates the row.
 pub fn status_in_place(msg: impl AsRef<str>) {
+    let text = format!("  {}", style::dim(msg.as_ref()));
+    if live_screen().is_some_and(|screen| screen.progress(&text)) {
+        return;
+    }
     print!("{}", status_in_place_line(msg));
     let _ = std::io::stdout().flush();
+}
+
+/// End an in-place progress row.
+///
+/// On a terminal the counter is a live row above the download row (which is
+/// always preceded by its own blank spacer row), so ending it is dropping the
+/// counter row while the download bar stays put; off a terminal the row is a
+/// `\r`-prefixed line that never carries a newline, so it is terminated here.
+pub fn in_place_end() {
+    if live_screen().is_some_and(|screen| screen.progress_end()) {
+        return;
+    }
+    println!();
+}
+
+/// Settle a transient progress row into a permanent dim line.
+///
+/// On a terminal the live block promotes the row above the remaining rows in
+/// one frame; without a transient row (but still with a live screen) the line
+/// is emitted as normal permanent output. Off a terminal it only closes the
+/// in-place row, matching [`in_place_end`].
+pub fn progress_settle(text: impl AsRef<str>) {
+    let text = text.as_ref();
+    if live_screen().is_some_and(|screen| screen.progress_settle(text)) {
+        return;
+    }
+    if has_live_screen() {
+        emit(text);
+        return;
+    }
+    println!();
 }
 
 /// The `\r\x1b[2K  {dim msg}` in-place status row as a styled string, without
@@ -354,16 +493,16 @@ pub fn status_in_place_line(msg: impl AsRef<str>) -> String {
 }
 /// Label-value pair (label accent bold).
 pub fn field(label: impl AsRef<str>, value: impl AsRef<str>) {
-    println!(
+    emit(format!(
         "  {} {}",
         style::accent_bold(label.as_ref()),
         value.as_ref()
-    );
+    ));
 }
 
 /// Operation completed with a success marker: check msg (green).
 pub fn done(msg: impl AsRef<str>) {
-    println!("{}", done_line(msg));
+    emit(done_line(msg));
 }
 
 /// The `  ✓ {msg}` completion line as a styled string, without printing.
@@ -392,18 +531,21 @@ pub fn commit_header(
     let counter = style::dim(format!("({index}/{total})"));
     let name = style::emphasis(pkg.as_ref());
     if new.as_ref().is_empty() {
-        println!("{counter} {name}");
+        emit(format!("{counter} {name}"));
     } else if old.as_ref().is_empty() {
         // Fresh install: `(k/N) name: new`.
-        println!("{counter} {name}: {}", style::success(new.as_ref()));
+        emit(format!(
+            "{counter} {name}: {}",
+            style::success(new.as_ref())
+        ));
     } else {
         // Upgrade: `(k/N) name: old -> new`.
-        println!(
+        emit(format!(
             "{counter} {name}: {} {} {}",
             style::success(old.as_ref()),
             style::accent("->"),
             style::success(new.as_ref())
-        );
+        ));
     }
 }
 
@@ -413,7 +555,11 @@ pub fn commit_header(
 /// rendered by [`commit_header`], so this line stays `✓ pkg` for grep-able
 /// pipe output.
 pub fn closure_done(pkg: impl AsRef<str>) {
-    println!("{} {}", style::success("✓"), style::emphasis(pkg.as_ref()));
+    emit(format!(
+        "{} {}",
+        style::success("✓"),
+        style::emphasis(pkg.as_ref())
+    ));
 }
 
 /// Per-package failure closure: `  ✗ pkg (err)`.
@@ -421,12 +567,12 @@ pub fn closure_done(pkg: impl AsRef<str>) {
 /// Like [`closure_done`] but with a bold red cross and the error message in
 /// red — the failure counterpart of the per-package commit closure.
 pub fn closure_fail(pkg: impl AsRef<str>, err: impl AsRef<str>) {
-    println!(
+    emit(format!(
         "{} {} ({})",
         style::danger_bold("✗"),
         style::emphasis(pkg.as_ref()),
         style::danger(err.as_ref())
-    );
+    ));
 }
 
 /// The outcome a report line states — one symbol and one [`style`] role each.
@@ -511,12 +657,16 @@ pub fn result_message_line(
 
 /// Print "ok".
 pub fn ok() {
-    println!("  {}", style::success(hok_i18n::t!("output.ok")));
+    emit(format!("  {}", style::success(hok_i18n::t!("output.ok"))));
 }
 
 /// Named entity + message (name emphasized).
 pub fn named(name: impl AsRef<str>, msg: impl AsRef<str>) {
-    println!("  {} {}", style::emphasis(name.as_ref()), msg.as_ref());
+    emit(format!(
+        "  {} {}",
+        style::emphasis(name.as_ref()),
+        msg.as_ref()
+    ));
 }
 
 /// Per-package counting action line: `(k/N) verb pkg`.
@@ -525,12 +675,12 @@ pub fn named(name: impl AsRef<str>, msg: impl AsRef<str>) {
 /// "which package + what action + result" in one readable row.
 #[allow(dead_code)] // reserved for the per-package counting rows (phases ②③)
 pub fn action(k: usize, n: usize, verb: impl AsRef<str>, pkg: impl AsRef<str>) {
-    println!(
+    emit(format!(
         "{} {} {}",
         style::dim(format!("({k}/{n})")),
         verb.as_ref(),
         style::emphasis(pkg.as_ref())
-    );
+    ));
 }
 
 /// Prompt user to continue or not.
@@ -785,5 +935,30 @@ mod tests {
                 "the detail is the caller's and passes through untouched"
             );
         });
+    }
+
+    /// A live screen takes the line only when it says it did; otherwise the
+    /// caller keeps its own stream (the redirected / nothing-drawn path).
+    #[test]
+    fn routing_prefers_the_live_screen_only_when_it_takes_the_line() {
+        struct Fake(bool);
+        impl LiveScreen for Fake {
+            fn line(&self, _text: &str) -> bool {
+                self.0
+            }
+            fn progress(&self, _text: &str) -> bool {
+                self.0
+            }
+            fn progress_end(&self) -> bool {
+                self.0
+            }
+            fn progress_settle(&self, _text: &str) -> bool {
+                self.0
+            }
+        }
+
+        assert!(!route(None, "plain"));
+        assert!(!route(Some(&Fake(false)), "unhandled"));
+        assert!(route(Some(&Fake(true)), "drawn above the rows"));
     }
 }

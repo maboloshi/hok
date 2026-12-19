@@ -92,7 +92,7 @@ pub fn extract(
     extract_dir: Option<&[&str]>,
     extract_to: Option<&[&str]>,
     innosetup: bool,
-    emitter: &Option<mpsc::Sender<Event>>,
+    emitter: &Option<mpsc::UnboundedSender<Event>>,
 ) -> Fallible<()> {
     // Compute effective extract_to path (join all subdirs components)
     let effective_dest = match extract_to {
@@ -123,7 +123,7 @@ fn extract_by_format(
     src: &Path,
     dest: &Path,
     extract_dir: Option<&[&str]>,
-    emitter: &Option<mpsc::Sender<Event>>,
+    emitter: &Option<mpsc::UnboundedSender<Event>>,
 ) -> Fallible<()> {
     match fmt {
         "7z" => extract_pseudo_7z(src, dest, extract_dir, emitter),
@@ -170,7 +170,7 @@ pub fn extract_by_marker_format(
     src: &Path,
     dest: &Path,
     extract_dir: Option<&[&str]>,
-    emitter: &Option<mpsc::Sender<Event>>,
+    emitter: &Option<mpsc::UnboundedSender<Event>>,
 ) -> Fallible<()> {
     crate::internal::fs::ensure_dir(dest)?;
     match format {
@@ -285,7 +285,7 @@ fn extract_pseudo_7z(
     src: &Path,
     dest: &Path,
     filter: Option<&[&str]>,
-    emitter: &Option<mpsc::Sender<Event>>,
+    emitter: &Option<mpsc::UnboundedSender<Event>>,
 ) -> Fallible<()> {
     // Read the whole file into memory once: block-parallel decoding shares
     // this buffer across worker threads. A plain 7z archive starts at
@@ -384,7 +384,7 @@ fn extract_7z_entries_mt(
     start: usize,
     dest: PathBuf,
     filter: Option<Vec<String>>,
-    emitter: Option<mpsc::Sender<Event>>,
+    emitter: Option<mpsc::UnboundedSender<Event>>,
 ) -> Fallible<()> {
     use sevenz_rust2::{Archive, BlockDecoder, Password};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -629,7 +629,7 @@ fn extract_zip(
     src: &Path,
     dest: &Path,
     filter: Option<&[&str]>,
-    emitter: &Option<mpsc::Sender<Event>>,
+    emitter: &Option<mpsc::UnboundedSender<Event>>,
 ) -> Fallible<()> {
     let source = Arc::new(ZipSource::File(src.to_path_buf()));
     let total = source.len()?;
@@ -655,7 +655,7 @@ fn extract_zip_mt(
     total: usize,
     dest: PathBuf,
     filter: Option<Vec<String>>,
-    emitter: Option<mpsc::Sender<Event>>,
+    emitter: Option<mpsc::UnboundedSender<Event>>,
 ) -> Fallible<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -879,7 +879,7 @@ fn extract_zip_embedded(
     start: usize,
     dest: &Path,
     filter: Option<&[&str]>,
-    emitter: &Option<mpsc::Sender<Event>>,
+    emitter: &Option<mpsc::UnboundedSender<Event>>,
 ) -> Fallible<()> {
     let source = Arc::new(ZipSource::Memory { data, start });
     let total = source.len()?;
@@ -899,7 +899,7 @@ fn extract_tar(
     dest: &Path,
     filter: Option<&[&str]>,
     compression: Option<Compression>,
-    emitter: &Option<mpsc::Sender<Event>>,
+    emitter: &Option<mpsc::UnboundedSender<Event>>,
 ) -> Fallible<()> {
     use tar::Archive as TarArchive;
 
@@ -1072,7 +1072,7 @@ fn extract_rar(
     src: &Path,
     dest: &Path,
     filter: Option<&[&str]>,
-    emitter: &Option<mpsc::Sender<Event>>,
+    emitter: &Option<mpsc::UnboundedSender<Event>>,
 ) -> Fallible<()> {
     use std::io::Write;
 
@@ -1163,7 +1163,7 @@ fn arg_with_path(prefix: &str, path: &Path) -> std::ffi::OsString {
 fn run_7z_exe(
     exe: &Path,
     args: &[std::ffi::OsString],
-    emitter: &Option<mpsc::Sender<Event>>,
+    emitter: &Option<mpsc::UnboundedSender<Event>>,
 ) -> Fallible<()> {
     let mut child = Command::new(exe)
         .args(args)
@@ -1201,7 +1201,7 @@ fn run_7z_exe(
                 .and_then(|s| s.parse::<u8>().ok())
                 && let Some(tx) = emitter
             {
-                let _ = tx.try_send(Event::PackageExtractProgress(format!("7z {}%", pct)));
+                let _ = tx.send(Event::PackageExtractProgress(format!("7z {}%", pct)));
             }
         }
     }
@@ -1441,7 +1441,7 @@ fn extract_7z_cli(
     dest: &Path,
     extract_dir: Option<&[&str]>,
     cli: &ScriptCliOptions,
-    emitter: &Option<mpsc::Sender<Event>>,
+    emitter: &Option<mpsc::UnboundedSender<Event>>,
 ) -> Fallible<()> {
     let single_extract_dir = extract_dir.and_then(|d| d.first().copied());
     let args = seven_zip_cli_args(src, dest, single_extract_dir, &cli.switches, cli.overwrite);
@@ -1497,7 +1497,7 @@ fn extract_inno_cli(
     dest: &Path,
     extract_dir: Option<&[&str]>,
     cli: &ScriptCliOptions,
-    _emitter: &Option<mpsc::Sender<Event>>,
+    _emitter: &Option<mpsc::UnboundedSender<Event>>,
 ) -> Fallible<()> {
     if cli.overwrite.is_some() {
         // Structurally unreachable: only `Expand-7zipArchive` declares
@@ -1526,7 +1526,7 @@ fn extract_with_cli(
     dest: &Path,
     extract_dir: Option<&[&str]>,
     cli: &ScriptCliOptions,
-    emitter: &Option<mpsc::Sender<Event>>,
+    emitter: &Option<mpsc::UnboundedSender<Event>>,
 ) -> Fallible<()> {
     crate::internal::fs::ensure_dir(dest)?;
     match format {
@@ -1552,7 +1552,7 @@ fn extract_with_cli(
 fn extract_with_7z_exe(
     src: &Path,
     dest: &Path,
-    emitter: &Option<mpsc::Sender<Event>>,
+    emitter: &Option<mpsc::UnboundedSender<Event>>,
 ) -> Fallible<()> {
     let args = vec![
         std::ffi::OsString::from("x"),
@@ -1584,7 +1584,7 @@ fn extract_msi(
     dest: &Path,
     extract_dir: Option<&[&str]>,
     switches: &[String],
-    emitter: &Option<mpsc::Sender<Event>>,
+    emitter: &Option<mpsc::UnboundedSender<Event>>,
 ) -> Fallible<()> {
     // Resolve lessmsi.exe from Scoop's shims or PATH, like `extract_with_7z_exe`.
     let exe = helper_exe("lessmsi");
@@ -1629,7 +1629,7 @@ fn extract_msi(
                 && let Some(tx) = emitter
             {
                 let pct = (n / t * 100.0).round() as u8;
-                let _ = tx.try_send(Event::PackageExtractProgress(format!("msi {}%", pct)));
+                let _ = tx.send(Event::PackageExtractProgress(format!("msi {}%", pct)));
             }
         }
     }
@@ -1707,7 +1707,7 @@ fn extract_innosetup(
     src: &Path,
     dest: &Path,
     filter: Option<&[&str]>,
-    emitter: &Option<mpsc::Sender<Event>>,
+    emitter: &Option<mpsc::UnboundedSender<Event>>,
 ) -> Fallible<()> {
     let data = std::fs::read(src)
         .map_err(|e| Error::ExtractionFailed(format!("cannot read {}: {}", src.display(), e)))?;
@@ -1768,7 +1768,7 @@ fn extract_innosetup_or_fallback(
     src: &Path,
     dest: &Path,
     filter: Option<&[&str]>,
-    emitter: &Option<mpsc::Sender<Event>>,
+    emitter: &Option<mpsc::UnboundedSender<Event>>,
 ) -> Fallible<()> {
     // Sniff the bytes once to pick Inno vs fallback. Genuine Inno is then
     // extracted by extract_innosetup; a rejection falls through to the
@@ -1796,7 +1796,7 @@ fn extract_nsis(
     src: &Path,
     dest: &Path,
     filter: Option<&[&str]>,
-    emitter: &Option<mpsc::Sender<Event>>,
+    emitter: &Option<mpsc::UnboundedSender<Event>>,
 ) -> Fallible<()> {
     let data = std::fs::read(src)
         .map_err(|e| Error::ExtractionFailed(format!("cannot read {}: {}", src.display(), e)))?;
@@ -2003,7 +2003,11 @@ fn extract_nsis(
 /// thousands of files (e.g. git's mingw64 tzdata) don't flood the event bus
 /// and terminal with per-file redraws. Formats without a known total emit
 /// nothing (Start/Done feedback is enough).
-fn emit_extract_progress(emitter: &Option<mpsc::Sender<Event>>, i: usize, total: Option<usize>) {
+fn emit_extract_progress(
+    emitter: &Option<mpsc::UnboundedSender<Event>>,
+    i: usize,
+    total: Option<usize>,
+) {
     const THROTTLE: usize = 50;
     let Some(total) = total else {
         return;
@@ -2012,7 +2016,7 @@ fn emit_extract_progress(emitter: &Option<mpsc::Sender<Event>>, i: usize, total:
         return;
     }
     if let Some(tx) = emitter {
-        let _ = tx.try_send(Event::PackageExtractProgress(format!(
+        let _ = tx.send(Event::PackageExtractProgress(format!(
             "{}/{}",
             i + 1,
             total
@@ -2090,7 +2094,7 @@ pub trait Archive: Send + Sync {
         extract_dir: Option<&[&str]>,
         extract_to: Option<&[&str]>,
         innosetup: bool,
-        emitter: &Option<mpsc::Sender<Event>>,
+        emitter: &Option<mpsc::UnboundedSender<Event>>,
     ) -> Fallible<()>;
 
     /// Extract a `[[HOK_EXTRACT]]` marker using the extractor its declared
@@ -2106,7 +2110,7 @@ pub trait Archive: Send + Sync {
         cache_path: &Path,
         dest_dir: &Path,
         extract_dir: Option<&[&str]>,
-        emitter: &Option<mpsc::Sender<Event>>,
+        emitter: &Option<mpsc::UnboundedSender<Event>>,
     ) -> Fallible<()>;
 
     /// Extract a `[[HOK_EXTRACT]]` marker that carried `Expand-*Archive` CLI
@@ -2124,7 +2128,7 @@ pub trait Archive: Send + Sync {
         dest_dir: &Path,
         extract_dir: Option<&[&str]>,
         cli: &ScriptCliOptions,
-        emitter: &Option<mpsc::Sender<Event>>,
+        emitter: &Option<mpsc::UnboundedSender<Event>>,
     ) -> Fallible<()>;
 }
 
@@ -2145,7 +2149,7 @@ impl Archive for RealArchive {
         extract_dir: Option<&[&str]>,
         extract_to: Option<&[&str]>,
         innosetup: bool,
-        emitter: &Option<mpsc::Sender<Event>>,
+        emitter: &Option<mpsc::UnboundedSender<Event>>,
     ) -> Fallible<()> {
         // Extraction (7z/zip/tar/rar decoding + disk writes) is CPU/IO
         // intensive and blocking: offload it to the tokio blocking pool so a
@@ -2183,7 +2187,7 @@ impl Archive for RealArchive {
         cache_path: &Path,
         dest_dir: &Path,
         extract_dir: Option<&[&str]>,
-        emitter: &Option<mpsc::Sender<Event>>,
+        emitter: &Option<mpsc::UnboundedSender<Event>>,
     ) -> Fallible<()> {
         // Same reasoning as `extract`: decoding + disk writes are blocking.
         let format = format.to_owned();
@@ -2214,7 +2218,7 @@ impl Archive for RealArchive {
         dest_dir: &Path,
         extract_dir: Option<&[&str]>,
         cli: &ScriptCliOptions,
-        emitter: &Option<mpsc::Sender<Event>>,
+        emitter: &Option<mpsc::UnboundedSender<Event>>,
     ) -> Fallible<()> {
         // Same reasoning as `extract`: spawning and waiting on an external
         // tool is blocking work and must not occupy a runtime worker.
@@ -2912,7 +2916,7 @@ mod tests {
             let dest = dir.join(if with_progress { "out_p" } else { "out_n" });
             std::fs::create_dir_all(&dest).unwrap();
             let tx = if with_progress {
-                let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
                 std::thread::spawn(move || {
                     loop {
                         match rx.try_recv() {

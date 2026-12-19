@@ -15,6 +15,9 @@ pub struct ScoopHandler {
     /// The package currently being extracted (set by PackageExtractStart),
     /// shown alongside the throttled file counter on progress events.
     extracting: Option<String>,
+    /// The last rendered extraction phrase, promoted to a permanent line above
+    /// the live block when extraction ends so the detail survives the run.
+    extracting_last: Option<String>,
 }
 
 impl EventHandler for ScoopHandler {
@@ -57,7 +60,9 @@ impl EventHandler for ScoopHandler {
             // with the package name from the start event.
             Event::PackageExtractStart(ctx) => {
                 self.extracting = Some(ctx.clone());
-                output::status_in_place(hok_i18n::t!("detail.extracting", ctx = ctx));
+                let phrase = hok_i18n::t!("detail.extracting", ctx = ctx);
+                self.extracting_last = Some(phrase.clone());
+                output::status_in_place(phrase);
             }
             Event::PackageExtractProgress(ctx) => {
                 // `ctx` is "n/total" for native extraction or "7z NN%" for the
@@ -70,15 +75,23 @@ impl EventHandler for ScoopHandler {
                 } else {
                     ctx.clone()
                 };
-                output::status_in_place(hok_i18n::t!("detail.extracting", ctx = ctx));
+                let phrase = hok_i18n::t!("detail.extracting", ctx = ctx);
+                self.extracting_last = Some(phrase.clone());
+                output::status_in_place(phrase);
             }
             Event::PackageExtractDone => {
-                // The extract progress line is redrawn with `\r` and never
-                // carries a trailing newline; terminate it here so the next
-                // output (closure or an interleaved tracing line under -vvv)
-                // starts on a fresh row instead of gluing onto the counter.
-                if self.extracting.take().is_some() {
-                    println!();
+                // The extract counter is a transient live row (or an in-place
+                // `\r` line off a terminal) and never carries a trailing
+                // newline. End it here; on a terminal also promote the final
+                // phrase to a permanent line above the live block so the
+                // extraction detail stays in the transcript instead of
+                // vanishing with the row.
+                let had_row = self.extracting.take().is_some();
+                let last = self.extracting_last.take();
+                if let Some(last) = last {
+                    output::progress_settle(format!("  {}", output::style::dim(last)));
+                } else if had_row {
+                    output::in_place_end();
                 }
             }
 
@@ -217,26 +230,29 @@ impl EventHandler for ScoopHandler {
             // each is coloured by its stream via the convention helper unless
             // the line carries its own script-embedded ANSI.
             Event::ScriptStdout(line) => {
-                println!(
+                output::line(format!(
                     "  {}",
                     output::script_line(output::ScriptStream::Info, line)
-                );
+                ));
             }
             Event::ScriptWarning(line) => {
-                println!(
+                output::line(format!(
                     "  {}",
                     output::script_line(output::ScriptStream::Warning, line)
-                );
+                ));
             }
             Event::ScriptStderr(line) => {
-                println!(
+                output::line(format!(
                     "  {}",
                     output::script_line(output::ScriptStream::Error, line)
-                );
+                ));
             }
             Event::ScriptDone { success, stderr } => {
                 if !success && !stderr.is_empty() {
-                    eprintln!("  {}", hok_i18n::t!("cmd.script_failed", stderr = stderr));
+                    output::line_err(format!(
+                        "  {}",
+                        hok_i18n::t!("cmd.script_failed", stderr = stderr)
+                    ));
                 }
             }
 
@@ -299,7 +315,10 @@ impl EventHandler for ScoopHandler {
 
 impl ScoopHandler {
     pub fn new() -> Self {
-        Self { extracting: None }
+        Self {
+            extracting: None,
+            extracting_last: None,
+        }
     }
 
     /// Render a single verbose lifecycle step as a localized "verb + object"

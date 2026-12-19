@@ -139,7 +139,7 @@ async fn commit_remove(
         let index = i + 1;
         if let Err(e) = commit_one_remove(session, package, purge, index, total).await {
             if let Some(tx) = session.emitter() {
-                let _ = tx.try_send(Event::PackageCommitFailed {
+                let _ = tx.send(Event::PackageCommitFailed {
                     name: package.name().to_owned(),
                     index,
                     total,
@@ -169,7 +169,7 @@ async fn commit_one_remove(
     debug!("remove: {} - starting", package.name());
 
     if let Some(tx) = session.emitter() {
-        let _ = tx.try_send(Event::PackageCommitStart {
+        let _ = tx.send(Event::PackageCommitStart {
             name: package.name().to_owned(),
             index,
             total,
@@ -479,7 +479,7 @@ async fn commit_one_remove(
     }
 
     if let Some(tx) = session.emitter() {
-        let _ = tx.try_send(Event::PackageCommitDone {
+        let _ = tx.send(Event::PackageCommitDone {
             name: package.name().to_owned(),
             index,
             total,
@@ -750,7 +750,7 @@ async fn reset_one(
     // version, it doesn't transition versions) closed by `✓ name`. Emitted
     // only on the success path after the running-process/broken checks above.
     if let Some(tx) = session.emitter() {
-        let _ = tx.try_send(Event::PackageCommitStart {
+        let _ = tx.send(Event::PackageCommitStart {
             name: name.to_owned(),
             index,
             total,
@@ -833,7 +833,7 @@ async fn reset_one(
     .await?;
 
     if let Some(tx) = session.emitter() {
-        let _ = tx.try_send(Event::PackageCommitDone {
+        let _ = tx.send(Event::PackageCommitDone {
             name: name.to_owned(),
             index,
             total,

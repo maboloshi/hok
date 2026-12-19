@@ -78,7 +78,7 @@ pub fn add(session: &Session, package: &Package) -> Fallible<()> {
         }
 
         if let Some(tx) = session.emitter() {
-            let _ = tx.try_send(Event::PackageEnvPathAddStart);
+            let _ = tx.send(Event::PackageEnvPathAddStart);
         }
 
         // Upstream passes `-Force`, so an entry that is already present is
@@ -89,7 +89,7 @@ pub fn add(session: &Session, package: &Package) -> Fallible<()> {
         announce_path_additions(session, &added);
 
         if let Some(tx) = session.emitter() {
-            let _ = tx.try_send(Event::PackageEnvPathAddDone);
+            let _ = tx.send(Event::PackageEnvPathAddDone);
         }
     }
 
@@ -105,7 +105,7 @@ pub fn add(session: &Session, package: &Package) -> Fallible<()> {
             // references inside it.
             let expanded = expand_env_vars(&expanded[0]);
             if let Some(tx) = session.emitter() {
-                let _ = tx.try_send(Event::PackageEnvVarSet {
+                let _ = tx.send(Event::PackageEnvVarSet {
                     name: key.clone(),
                     value: expanded.clone(),
                     global,
@@ -161,7 +161,7 @@ fn remove_impl(
         let app_path = session.app_dir(package.name());
 
         if let Some(tx) = session.emitter() {
-            let _ = tx.try_send(Event::PackageEnvPathRemoveStart);
+            let _ = tx.send(Event::PackageEnvPathRemoveStart);
         }
 
         // The same `env_add_path_entries` filtering as the install side:
@@ -182,7 +182,7 @@ fn remove_impl(
         }
 
         if let Some(tx) = session.emitter() {
-            let _ = tx.try_send(Event::PackageEnvPathRemoveDone);
+            let _ = tx.send(Event::PackageEnvPathRemoveDone);
         }
     }
 
@@ -193,7 +193,7 @@ fn remove_impl(
 
         for key in env_set.keys() {
             if let Some(tx) = session.emitter() {
-                let _ = tx.try_send(Event::PackageEnvVarRemove {
+                let _ = tx.send(Event::PackageEnvVarRemove {
                     name: key.clone(),
                     global,
                 });

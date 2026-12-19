@@ -43,8 +43,25 @@ use crate::{cui, format, output};
 use crossterm::{ExecutableCommand, cursor};
 use libscoop::package::sync::Transaction;
 use libscoop::{Event, EventHandler, Session};
-use std::collections::HashMap;
 use std::io::{IsTerminal, Write};
+
+/// Script transcript flush cadence while the live block is on screen.
+const SCRIPT_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(80);
+/// Line threshold at which the buffered transcript flushes immediately.
+const SCRIPT_FLUSH_LINES: usize = 16;
+
+/// Flush buffered manifest-script output above the live block in one frame.
+///
+/// When no live block exists the lines are handed back to the normal output
+/// path so a redirected / non-pipelined run still prints them on stdout.
+fn flush_script_lines(bar: &std::sync::Mutex<cui::DownloadBar>) {
+    let pending = bar.lock().unwrap_or_else(|e| e.into_inner()).flush_script();
+    if let Some(lines) = pending {
+        for line in lines {
+            output::line(line);
+        }
+    }
+}
 
 /// RAII guard: hides cursor on construction, restores on drop.
 ///
@@ -86,17 +103,23 @@ pub fn run_event_loop(
         .expect("event bus outbound receiver already taken");
     let tx = session.event_bus().sender();
 
+    // The download/commit block: one renderer owns the terminal from the first
+    // progress event to the end of the run. Permanent output is routed above it
+    // (`output::set_live_screen`), so the pipelined install mode can commit a
+    // package while the rest keep downloading without tearing the row down and
+    // rebuilding it for every commit.
+    let bar = std::sync::Arc::new(std::sync::Mutex::new(cui::DownloadBar::new()));
+    output::set_live_screen(
+        cui::DownloadBar::visible().then(|| bar.clone() as std::sync::Arc<dyn output::LiveScreen>),
+    );
+
     tokio::spawn(async move {
         let _guard = CursorGuard::hide();
-        let mut dlprogress = cui::DownloadBar::new();
-        // Pipelined mode (`install_during_download`) bookkeeping: which packages
-        // are still downloading, how many bytes each already transferred, and
-        // whether a commit may suspend the download line.
-        let mut dlpending: Vec<(String, u64)> = Vec::new();
-        let mut dl_done: HashMap<String, u64> = HashMap::new();
-        let mut pipeline_bar = false;
+        let mut script_tick = tokio::time::interval(SCRIPT_FLUSH_INTERVAL);
+        script_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // tokio::select! is the orchestration point between the backend event
-        // stream and (in the prompt arms below) the frontend's stdin input.
+        // stream, the transcript flush timer, and (in the prompt arms below)
+        // the frontend's stdin input.
         loop {
             let event = tokio::select! {
                 biased;
@@ -105,6 +128,10 @@ pub fn run_event_loop(
                     // The session dropped its outbound sender: stop.
                     None => break,
                 },
+                _ = script_tick.tick() => {
+                    flush_script_lines(&bar);
+                    continue;
+                }
             };
             match event {
                 // PackageDownloadStart: on a terminal swallow so scoop_handler does
@@ -125,25 +152,18 @@ pub fn run_event_loop(
                     packages,
                     verify_files,
                 } => {
-                    dlpending = packages.clone();
-                    dl_done.clear();
-                    dlprogress.begin(&packages, verify_files);
-                    continue;
-                }
-
-                // Pipelined mode: this package is done downloading and about to
-                // be committed, so it leaves the line's pending set.
-                Event::PackageDownloadPackageDone { ref ident } => {
-                    pipeline_bar = true;
-                    dlpending.retain(|(id, _)| id != ident);
+                    bar.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .begin(&packages, verify_files);
                     continue;
                 }
 
                 // Download progress — push per-package cumulative bytes into the
                 // single download line.
                 Event::PackageDownloadProgress(ref ctx) => {
-                    dl_done.insert(ctx.ident.clone(), ctx.pkg_done);
-                    dlprogress.update(&ctx.ident, ctx.pkg_done);
+                    bar.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .update(&ctx.ident, ctx.pkg_done);
                     continue;
                 }
 
@@ -151,7 +171,9 @@ pub fn run_event_loop(
                 // (`· verifying n/m` + the ✓/✗ tail), which is why it must not
                 // be handed to the handler while the bar is live.
                 Event::PackageVerifyProgress(ref ctx) => {
-                    dlprogress.update_verify(ctx);
+                    bar.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .update_verify(ctx);
                     continue;
                 }
 
@@ -161,52 +183,59 @@ pub fn run_event_loop(
                 Event::PackageIntegrityCheckStart
                 | Event::PackageIntegrityCheckProgress(_)
                 | Event::PackageIntegrityCheckDone => {
-                    if dlprogress.is_active() {
+                    if bar.lock().unwrap_or_else(|e| e.into_inner()).is_active() {
                         continue;
                     }
                 }
 
-                // Download finished: move off the progress line.
+                // Download phase finished: the transfer row leaves the screen.
+                // A commit that started before the last transfer may still own
+                // the progress row, and the block keeps it.
                 Event::PackageDownloadDone => {
-                    dlprogress.finish();
-                    dlpending.clear();
-                    pipeline_bar = false;
+                    bar.lock().unwrap_or_else(|e| e.into_inner()).finish();
                     continue;
                 }
 
-                // Pipelined mode: a commit owns the terminal while it runs (its
-                // output is written as ordinary lines, including in-place
-                // extraction counters), so the download line steps aside and
-                // comes back for whatever is still in flight afterwards.
-                Event::PackageCommitStart { .. } => {
-                    if dlprogress.is_active() {
-                        dlprogress.finish();
-                    }
-                }
-                Event::PackageCommitDone { .. } | Event::PackageCommitFailed { .. } => {
-                    if pipeline_bar && !dlprogress.is_active() && !dlpending.is_empty() {
-                        dlprogress.resume(&dlpending, &dl_done);
+                // Manifest-script output is permanent transcript, buffered and
+                // flushed above the live block in batches (line threshold or
+                // timer) rather than riding a transient row or repainting the
+                // block once per line.
+                Event::ScriptStdout(_) | Event::ScriptWarning(_) | Event::ScriptStderr(_) => {
+                    let (stream, line) = match &event {
+                        Event::ScriptStdout(line) => (output::ScriptStream::Info, line),
+                        Event::ScriptWarning(line) => (output::ScriptStream::Warning, line),
+                        Event::ScriptStderr(line) => (output::ScriptStream::Error, line),
+                        _ => unreachable!("the arm matches exactly these three variants"),
+                    };
+                    let flush_now = {
+                        let mut state = bar.lock().unwrap_or_else(|e| e.into_inner());
+                        if state.live() {
+                            state.script(format!("  {}", output::script_line(stream, line)));
+                            Some(state.script_len() >= SCRIPT_FLUSH_LINES)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(flush_now) = flush_now {
+                        if flush_now {
+                            flush_script_lines(&bar);
+                        }
+                        continue;
                     }
                 }
 
-                // Cache hit while the aggregate bar is live: route it through the
-                // bar so it is drawn above the progress row instead of a
-                // plain println that would share (and corrupt) the bar line.
-                Event::PackageCacheHit {
-                    ref name,
-                    ref version,
-                    ..
-                } => {
-                    if dlprogress.is_active() {
-                        dlprogress.note(output::status_line(hok_i18n::t!(
-                            "detail.loading_cache",
-                            name = name,
-                            version = version
-                        )));
-                        continue;
-                    }
-                    // No bar (not a terminal / nothing downloading): fall through
-                    // to the handler, which prints a normal status line.
+                // A stage boundary: flush pending script lines before the next
+                // stage's output so transcript and extraction feedback keep
+                // their actual order.
+                Event::PackageExtractStart(_) | Event::ScriptDone { .. } => {
+                    flush_script_lines(&bar);
+                }
+
+                // The package's commit is over: move its buffered script
+                // transcript into the permanent output before the handler draws
+                // the ✓/✗ closure, so the two read in the order they happened.
+                Event::PackageCommitDone { .. } | Event::PackageCommitFailed { .. } => {
+                    flush_script_lines(&bar);
                 }
 
                 // Interactive prompt: select from multiple package candidates
@@ -270,7 +299,12 @@ pub fn run_event_loop(
                 // Sync done — end the loop. The "all apps are up to date"
                 // message is the update command's concern (it knows whether
                 // anything was upgradable), not the event loop's.
-                Event::PackageSyncDone => break,
+                Event::PackageSyncDone => {
+                    // A cancelled or failed run can end without the commit
+                    // boundary that normally flushes the transcript.
+                    flush_script_lines(&bar);
+                    break;
+                }
 
                 // Standalone download done — no install/update semantics.
                 Event::DownloadDone => break,
@@ -283,6 +317,9 @@ pub fn run_event_loop(
             handler.handle(&event);
         }
 
+        // The run is over: permanent output goes back to its own streams (the
+        // command's tail summary, a caller's error message, ...).
+        output::set_live_screen(None);
         handler.on_finished();
     })
 }
