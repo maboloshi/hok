@@ -56,6 +56,13 @@ pub(crate) fn hash_file(path: &Path, hash: &HashString, pkg_name: &str, url: &st
         // Upstream removes the corrupt cache file on a hash mismatch
         // (lib/download.ps1:122-125) so the next attempt re-downloads instead
         // of failing forever.
+        //
+        // Note: there is no automatic re-download within the current run — the
+        // mismatch is only recorded and the package waits for the next
+        // invocation. Transport-level retries (download.rs / download_fragmented.rs)
+        // happen before hashing and never cover this case. Re-downloading once
+        // after a mismatch is a possible future enhancement; if added, keep it
+        // bounded and aligned with upstream's failure reporting.
         let _ = std::fs::remove_file(path);
         let ctx = super::HashMismatchContext::new(
             pkg_name.to_owned(),
